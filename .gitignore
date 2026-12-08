@@ -32,3 +32,10 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Wails / Frontend
+.task
+.wails
+bin
+frontend/dist
+frontend/node_modules

@@ -1,0 +1,19 @@
+services:
+  postgres:
+    image: postgres:19-alpine
+    environment:
+      POSTGRES_USER: b2desktop
+      POSTGRES_PASSWORD: b2desktop
+      POSTGRES_DB: b2desktop
+    ports:
+      - "5432:5432"
+    volumes:
+      - b2desktop_pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U b2desktop -d b2desktop"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  b2desktop_pgdata:
