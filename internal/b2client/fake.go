@@ -1,0 +1,374 @@
+package b2client
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// FakeFactory is an in-memory Factory for unit tests.
+type FakeFactory struct {
+	mu      sync.Mutex
+	Clients map[string]*FakeClient // keyed by keyID + ":" + appKey
+	AuthErr error
+}
+
+func NewFakeFactory() *FakeFactory {
+	return &FakeFactory{
+		Clients: make(map[string]*FakeClient),
+	}
+}
+
+func (f *FakeFactory) Register(keyID, appKey string, c *FakeClient) {
+	f.mu.Lock()
+	f.Clients[keyID+":"+appKey] = c
+	f.mu.Unlock()
+}
+
+func (f *FakeFactory) NewClient(ctx context.Context, keyID, appKey string) (Client, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.AuthErr != nil {
+		return nil, f.AuthErr
+	}
+	if c, ok := f.Clients[keyID+":"+appKey]; ok {
+		return c, nil
+	}
+	return nil, errors.New("invalid B2 credentials")
+}
+
+// FakeObject represents an object stored in a FakeBucket.
+type FakeObject struct {
+	Name            string
+	FileID          string
+	ContentType     string
+	UploadTimestamp int64
+	Data            []byte
+}
+
+// FakeClient is an in-memory B2 Client supporting restricted-key errors and bucket ops.
+type FakeClient struct {
+	mu             sync.RWMutex
+	Buckets        map[string]*FakeBucket
+	ListBucketsErr error
+	BucketErr      error
+}
+
+func NewFakeClient() *FakeClient {
+	return &FakeClient{
+		Buckets: make(map[string]*FakeBucket),
+	}
+}
+
+func (c *FakeClient) AddBucket(name, bucketType string) *FakeBucket {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	b := &FakeBucket{
+		name:    name,
+		id:      "bkt-" + name,
+		bType:   bucketType,
+		objects: make(map[string][]FakeObject),
+		client:  c,
+	}
+	c.Buckets[name] = b
+	return b
+}
+
+func (c *FakeClient) ListBuckets(ctx context.Context) ([]BucketInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.ListBucketsErr != nil {
+		return nil, c.ListBucketsErr
+	}
+	names := make([]string, 0, len(c.Buckets))
+	for name := range c.Buckets {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]BucketInfo, 0, len(names))
+	for _, name := range names {
+		b := c.Buckets[name]
+		out = append(out, BucketInfo{Name: b.name, ID: b.id, Type: b.bType})
+	}
+	return out, nil
+}
+
+func (c *FakeClient) Bucket(ctx context.Context, name string) (Bucket, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.BucketErr != nil {
+		return nil, c.BucketErr
+	}
+	b, ok := c.Buckets[name]
+	if !ok {
+		return nil, fmt.Errorf("bucket %q not found", name)
+	}
+	return b, nil
+}
+
+func (c *FakeClient) CreateBucket(ctx context.Context, name, bucketType string) (BucketInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return BucketInfo{}, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, exists := c.Buckets[name]; exists {
+		return BucketInfo{}, fmt.Errorf("bucket %q already exists", name)
+	}
+	b := &FakeBucket{
+		name:    name,
+		id:      "bkt-" + name,
+		bType:   bucketType,
+		objects: make(map[string][]FakeObject),
+		client:  c,
+	}
+	c.Buckets[name] = b
+	return BucketInfo{Name: b.name, ID: b.id, Type: b.bType}, nil
+}
+
+// FakeBucket is an in-memory Bucket supporting prefix/delimiter pagination and cancelable I/O.
+type FakeBucket struct {
+	mu      sync.RWMutex
+	name    string
+	id      string
+	bType   string
+	objects map[string][]FakeObject
+	client  *FakeClient
+}
+
+func (b *FakeBucket) PutObject(obj FakeObject) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if obj.FileID == "" {
+		obj.FileID = fmt.Sprintf("fid-%s-%d", obj.Name, len(b.objects[obj.Name])+1)
+	}
+	if obj.ContentType == "" {
+		obj.ContentType = "application/octet-stream"
+	}
+	if obj.UploadTimestamp == 0 {
+		obj.UploadTimestamp = time.Now().UnixMilli()
+	}
+	b.objects[obj.Name] = append(b.objects[obj.Name], obj)
+}
+
+func (b *FakeBucket) Name() string {
+	return b.name
+}
+
+func (b *FakeBucket) Info(ctx context.Context) (BucketInfo, error) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return BucketInfo{Name: b.name, ID: b.id, Type: b.bType}, nil
+}
+
+func (b *FakeBucket) Delete(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b.client.mu.Lock()
+	delete(b.client.Buckets, b.name)
+	b.client.mu.Unlock()
+	return nil
+}
+
+func (b *FakeBucket) UpdateType(ctx context.Context, bucketType string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	b.bType = bucketType
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *FakeBucket) ListObjects(ctx context.Context, prefix, cursor string, limit int) (ListResult, error) {
+	if err := ctx.Err(); err != nil {
+		return ListResult{}, err
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+
+	b.mu.RLock()
+	folders := make(map[string]bool)
+	var all []ObjectItem
+	for name, versions := range b.objects {
+		if len(versions) == 0 || !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(name, prefix)
+		if idx := strings.Index(rest, "/"); idx >= 0 {
+			folderName := prefix + rest[:idx+1]
+			if !folders[folderName] {
+				folders[folderName] = true
+				all = append(all, ObjectItem{
+					Name:     folderName,
+					IsFolder: true,
+				})
+			}
+			continue
+		}
+		latest := versions[len(versions)-1]
+		all = append(all, ObjectItem{
+			Name:            latest.Name,
+			FileID:          latest.FileID,
+			ContentType:     latest.ContentType,
+			Size:            int64(len(latest.Data)),
+			UploadTimestamp: latest.UploadTimestamp,
+			IsFolder:        false,
+		})
+	}
+	b.mu.RUnlock()
+
+	sort.Slice(all, func(i, j int) bool { return all[i].Name < all[j].Name })
+
+	offset := 0
+	if cursor != "" {
+		parsed, err := strconv.Atoi(cursor)
+		if err != nil || parsed < 0 {
+			return ListResult{}, errors.New("invalid cursor")
+		}
+		offset = parsed
+	}
+	if offset >= len(all) {
+		return ListResult{Items: []ObjectItem{}, NextCursor: ""}, nil
+	}
+	end := offset + limit
+	nextCursor := ""
+	if end < len(all) {
+		nextCursor = strconv.Itoa(end)
+	} else {
+		end = len(all)
+	}
+
+	return ListResult{
+		Items:      all[offset:end],
+		NextCursor: nextCursor,
+	}, nil
+}
+
+func (b *FakeBucket) NewWriter(ctx context.Context, key string, chunkSize, concurrentUploads int) Writer {
+	return &fakeWriter{
+		ctx: ctx,
+		b:   b,
+		key: key,
+		cb:  progressFromContext(ctx),
+	}
+}
+
+func (b *FakeBucket) NewReader(ctx context.Context, key string) (Reader, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	b.mu.RLock()
+	versions := b.objects[key]
+	b.mu.RUnlock()
+	if len(versions) == 0 {
+		return nil, fmt.Errorf("object %q not found", key)
+	}
+	data := append([]byte(nil), versions[len(versions)-1].Data...)
+	return &fakeReader{ctx: ctx, r: bytes.NewReader(data)}, nil
+}
+
+func (b *FakeBucket) DeleteObject(ctx context.Context, key, fileID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	versions := b.objects[key]
+	if len(versions) == 0 {
+		return fmt.Errorf("object %q not found", key)
+	}
+	if fileID == "" {
+		delete(b.objects, key)
+		return nil
+	}
+	kept := versions[:0]
+	found := false
+	for _, v := range versions {
+		if v.FileID == fileID {
+			found = true
+			continue
+		}
+		kept = append(kept, v)
+	}
+	if !found {
+		return fmt.Errorf("object %q (fileID %s) not found", key, fileID)
+	}
+	if len(kept) == 0 {
+		delete(b.objects, key)
+	} else {
+		b.objects[key] = kept
+	}
+	return nil
+}
+
+type fakeWriter struct {
+	ctx context.Context
+	b   *FakeBucket
+	key string
+	buf bytes.Buffer
+	cb  ProgressCallback
+}
+
+func (w *fakeWriter) Write(p []byte) (int, error) {
+	if err := w.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := w.buf.Write(p)
+	if w.cb != nil {
+		w.cb(int64(w.buf.Len()), -1)
+	}
+	return n, err
+}
+
+func (w *fakeWriter) Close() error {
+	if err := w.ctx.Err(); err != nil {
+		return err
+	}
+	w.b.PutObject(FakeObject{
+		Name: w.key,
+		Data: append([]byte(nil), w.buf.Bytes()...),
+	})
+	return nil
+}
+
+type fakeReader struct {
+	ctx context.Context
+	r   *bytes.Reader
+}
+
+func (r *fakeReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(p)
+}
+
+func (r *fakeReader) Close() error {
+	return nil
+}
+
+var (
+	_ Factory = (*BlazerFactory)(nil)
+	_ Factory = (*FakeFactory)(nil)
+	_ io.ReadCloser  = (*fakeReader)(nil)
+	_ io.WriteCloser = (*fakeWriter)(nil)
+)
