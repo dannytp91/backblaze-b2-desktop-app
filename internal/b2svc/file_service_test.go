@@ -1,0 +1,72 @@
+package b2svc
+
+import (
+	"fmt"
+	"testing"
+
+	"b2desktop/internal/b2client"
+	"b2desktop/internal/creds"
+)
+
+func TestFileService_PrefixPaginationAndLimitClamping(t *testing.T) {
+	repo := newMemAccountRepo()
+	credStore := creds.NewMemoryStore()
+	factory := b2client.NewFakeFactory()
+
+	fc := b2client.NewFakeClient()
+	bkt := fc.AddBucket("docs", "allPrivate")
+	bkt.PutObject(b2client.FakeObject{Name: "a.pdf", ContentType: "application/pdf", Data: []byte("pdf")})
+	bkt.PutObject(b2client.FakeObject{Name: "b.png", ContentType: "image/png", Data: []byte("png")})
+	bkt.PutObject(b2client.FakeObject{Name: "c.txt", ContentType: "text/plain", Data: []byte("txt")})
+	bkt.PutObject(b2client.FakeObject{Name: "reports/2026/q1.pdf", ContentType: "application/pdf", Data: []byte("q1")})
+	bkt.PutObject(b2client.FakeObject{Name: "reports/2026/q2.pdf", ContentType: "application/pdf", Data: []byte("q2")})
+	factory.Register("key-1234", "sec", fc)
+
+	auth := NewAuthService(repo, credStore, factory)
+	if _, err := auth.AddAccount(AddAccountRequest{Label: "Std", KeyID: "key-1234", AppKey: "sec"}); err != nil {
+		t.Fatalf("AddAccount: %v", err)
+	}
+	svc := NewFileService(auth)
+
+	// Paginate root prefix with limit=2 (items: a.pdf, b.png, c.txt, reports/).
+	page1, err := svc.ListObjects("docs", "", "", 2)
+	if err != nil {
+		t.Fatalf("page1 failed: %v", err)
+	}
+	if len(page1.Items) != 2 || page1.NextCursor == "" {
+		t.Fatalf("unexpected page1: %+v", page1)
+	}
+
+	page2, err := svc.ListObjects("docs", "", page1.NextCursor, 2)
+	if err != nil {
+		t.Fatalf("page2 failed: %v", err)
+	}
+	if len(page2.Items) != 2 || page2.NextCursor != "" {
+		t.Fatalf("unexpected page2: %+v", page2)
+	}
+	if !page2.Items[1].IsFolder || page2.Items[1].Name != "reports/" {
+		t.Fatalf("expected synthetic folder reports/, got %+v", page2.Items[1])
+	}
+
+	// Navigate into prefix reports/2026/.
+	sub, err := svc.ListObjects("docs", "reports/2026/", "", 0) // limit <= 0 clamps to 200
+	if err != nil {
+		t.Fatalf("prefix browse failed: %v", err)
+	}
+	if len(sub.Items) != 2 || sub.Items[0].Name != "reports/2026/q1.pdf" {
+		t.Fatalf("unexpected prefix items: %+v", sub.Items)
+	}
+
+	// Limit > 1000 clamps to 1000.
+	bigBkt := fc.AddBucket("many", "allPrivate")
+	for i := 0; i < 1005; i++ {
+		bigBkt.PutObject(b2client.FakeObject{Name: fmt.Sprintf("f-%04d.txt", i)})
+	}
+	clamped, err := svc.ListObjects("many", "", "", 5000)
+	if err != nil {
+		t.Fatalf("clamped ListObjects failed: %v", err)
+	}
+	if len(clamped.Items) != MaxListLimit || clamped.NextCursor == "" {
+		t.Fatalf("clamped len=%d nextCursor=%q, want %d with non-empty cursor", len(clamped.Items), clamped.NextCursor, MaxListLimit)
+	}
+}

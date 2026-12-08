@@ -1,0 +1,413 @@
+package b2client
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Backblaze/blazer/b2"
+	"github.com/google/uuid"
+)
+
+// ErrPermissionDenied is returned (or matched) when a B2 key lacks capability for an operation.
+var ErrPermissionDenied = errors.New("b2 permission denied")
+
+// BucketInfo is the JSON-friendly summary of a Backblaze B2 bucket.
+type BucketInfo struct {
+	Name string `json:"name"`
+	ID   string `json:"id"`
+	Type string `json:"type"`
+}
+
+// ObjectItem represents either a synthetic folder prefix or a file object in a bucket listing.
+type ObjectItem struct {
+	Name            string `json:"name"`
+	FileID          string `json:"fileId"`
+	ContentType     string `json:"contentType"`
+	Size            int64  `json:"size"`
+	UploadTimestamp int64  `json:"uploadTimestamp"`
+	IsFolder        bool   `json:"isFolder"`
+}
+
+// ListResult holds one page of prefix listing results.
+type ListResult struct {
+	Items      []ObjectItem `json:"items"`
+	NextCursor string       `json:"nextCursor"`
+}
+
+// Writer streams uploaded object bytes to B2.
+type Writer interface {
+	io.WriteCloser
+}
+
+// Reader streams downloaded object bytes from B2.
+type Reader interface {
+	io.ReadCloser
+}
+
+// Factory constructs authenticated B2 clients.
+type Factory interface {
+	NewClient(ctx context.Context, keyID, appKey string) (Client, error)
+}
+
+// Client is the narrow Stage 1 B2 client interface.
+type Client interface {
+	ListBuckets(ctx context.Context) ([]BucketInfo, error)
+	Bucket(ctx context.Context, name string) (Bucket, error)
+	CreateBucket(ctx context.Context, name, bucketType string) (BucketInfo, error)
+}
+
+// Bucket is the narrow Stage 1 B2 bucket interface.
+type Bucket interface {
+	Name() string
+	Info(ctx context.Context) (BucketInfo, error)
+	Delete(ctx context.Context) error
+	UpdateType(ctx context.Context, bucketType string) error
+	ListObjects(ctx context.Context, prefix, cursor string, limit int) (ListResult, error)
+	NewWriter(ctx context.Context, key string, chunkSize, concurrentUploads int) Writer
+	NewReader(ctx context.Context, key string) (Reader, error)
+	DeleteObject(ctx context.Context, key, fileID string) error
+}
+
+// ProgressCallback receives cumulative transfer progress updates.
+type ProgressCallback func(bytesComplete, bytesTotal int64)
+
+type progressCtxKey struct{}
+
+// WithProgress attaches a ProgressCallback to ctx for NewWriter.
+func WithProgress(ctx context.Context, cb ProgressCallback) context.Context {
+	if cb == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, progressCtxKey{}, cb)
+}
+
+func progressFromContext(ctx context.Context) ProgressCallback {
+	cb, _ := ctx.Value(progressCtxKey{}).(ProgressCallback)
+	return cb
+}
+
+// IsPermissionDenied reports whether err indicates a B2 authorization/capability error.
+func IsPermissionDenied(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrPermissionDenied) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unauthorized") ||
+		strings.Contains(msg, "401") ||
+		strings.Contains(msg, "403") ||
+		strings.Contains(msg, "capabilit")
+}
+
+// BlazerFactory creates real clients backed by github.com/Backblaze/blazer/b2.
+type BlazerFactory struct{}
+
+func NewBlazerFactory() *BlazerFactory {
+	return &BlazerFactory{}
+}
+
+func (f *BlazerFactory) NewClient(ctx context.Context, keyID, appKey string) (Client, error) {
+	start := time.Now()
+	c, err := b2.NewClient(ctx, keyID, appKey)
+	slog.Info("b2.NewClient", "duration_ms", time.Since(start).Milliseconds(), "err", err)
+	if err != nil {
+		return nil, err
+	}
+	return &blazerClient{
+		c:       c,
+		buckets: make(map[string]*blazerBucket),
+	}, nil
+}
+
+type blazerClient struct {
+	c       *b2.Client
+	mu      sync.Mutex
+	buckets map[string]*blazerBucket
+}
+
+func (c *blazerClient) ListBuckets(ctx context.Context) ([]BucketInfo, error) {
+	start := time.Now()
+	buckets, err := c.c.ListBuckets(ctx)
+	slog.Info("b2.ListBuckets", "count", len(buckets), "duration_ms", time.Since(start).Milliseconds(), "err", err)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]BucketInfo, 0, len(buckets))
+	for _, b := range buckets {
+		bType := ""
+		if attrs, attrErr := b.Attrs(ctx); attrErr == nil && attrs != nil {
+			bType = string(attrs.Type)
+		}
+		out = append(out, BucketInfo{
+			Name: b.Name(),
+			ID:   b.ID(),
+			Type: bType,
+		})
+	}
+	return out, nil
+}
+
+func (c *blazerClient) Bucket(ctx context.Context, name string) (Bucket, error) {
+	c.mu.Lock()
+	if cached, ok := c.buckets[name]; ok {
+		c.mu.Unlock()
+		return cached, nil
+	}
+	c.mu.Unlock()
+
+	start := time.Now()
+	b, err := c.c.Bucket(ctx, name)
+	slog.Info("b2.Bucket", "bucket", name, "duration_ms", time.Since(start).Milliseconds(), "err", err)
+	if err != nil {
+		return nil, err
+	}
+	wrapped := &blazerBucket{
+		b:     b,
+		iters: make(map[string]*cachedIterator),
+	}
+	c.mu.Lock()
+	c.buckets[name] = wrapped
+	c.mu.Unlock()
+	return wrapped, nil
+}
+
+func (c *blazerClient) CreateBucket(ctx context.Context, name, bucketType string) (BucketInfo, error) {
+	start := time.Now()
+	attrs := &b2.BucketAttrs{Type: b2.BucketType(bucketType)}
+	b, err := c.c.NewBucket(ctx, name, attrs)
+	slog.Info("b2.NewBucket", "bucket", name, "type", bucketType, "duration_ms", time.Since(start).Milliseconds(), "err", err)
+	if err != nil {
+		return BucketInfo{}, err
+	}
+	return BucketInfo{
+		Name: b.Name(),
+		ID:   b.ID(),
+		Type: bucketType,
+	}, nil
+}
+
+const iterTTL = 5 * time.Minute
+
+type cachedIterator struct {
+	iter      *b2.ObjectIterator
+	cancel    context.CancelFunc
+	expiresAt time.Time
+}
+
+type blazerBucket struct {
+	b     *b2.Bucket
+	mu    sync.Mutex
+	iters map[string]*cachedIterator
+}
+
+func (b *blazerBucket) Name() string {
+	return b.b.Name()
+}
+
+func (b *blazerBucket) Info(ctx context.Context) (BucketInfo, error) {
+	bType := ""
+	if attrs, err := b.b.Attrs(ctx); err == nil && attrs != nil {
+		bType = string(attrs.Type)
+	}
+	return BucketInfo{
+		Name: b.b.Name(),
+		ID:   b.b.ID(),
+		Type: bType,
+	}, nil
+}
+
+func (b *blazerBucket) Delete(ctx context.Context) error {
+	start := time.Now()
+	err := b.b.Delete(ctx)
+	slog.Info("b2.Bucket.Delete", "bucket", b.b.Name(), "duration_ms", time.Since(start).Milliseconds(), "err", err)
+	return err
+}
+
+func (b *blazerBucket) UpdateType(ctx context.Context, bucketType string) error {
+	start := time.Now()
+	err := b.b.Update(ctx, &b2.BucketAttrs{Type: b2.BucketType(bucketType)})
+	slog.Info("b2.Bucket.Update", "bucket", b.b.Name(), "type", bucketType, "duration_ms", time.Since(start).Milliseconds(), "err", err)
+	return err
+}
+
+// ListObjects returns up to limit objects/folders for prefix.
+// shortcut: blazer v0.11.0 does not expose a serializable b2.Cursor on ObjectIterator, so we hold
+// a 5-minute server-side iterator per opaque cursor token; replace if blazer adds cursor export.
+func (b *blazerBucket) ListObjects(ctx context.Context, prefix, cursor string, limit int) (ListResult, error) {
+	start := time.Now()
+	if limit <= 0 {
+		limit = 200
+	}
+
+	var entry *cachedIterator
+	var token string
+
+	b.mu.Lock()
+	b.evictExpiredLocked()
+	if cursor != "" {
+		var ok bool
+		entry, ok = b.iters[cursor]
+		if !ok {
+			b.mu.Unlock()
+			return ListResult{}, errors.New("pagination cursor expired; reload folder")
+		}
+		token = cursor
+		entry.expiresAt = time.Now().Add(iterTTL)
+	} else {
+		iterCtx, cancel := context.WithCancel(context.Background())
+		opts := []b2.ListOption{
+			b2.ListDelimiter("/"),
+			b2.ListPageSize(limit),
+		}
+		if prefix != "" {
+			opts = append(opts, b2.ListPrefix(prefix))
+		}
+		entry = &cachedIterator{
+			iter:      b.b.List(iterCtx, opts...),
+			cancel:    cancel,
+			expiresAt: time.Now().Add(iterTTL),
+		}
+		token = uuid.NewString()
+		b.iters[token] = entry
+	}
+	b.mu.Unlock()
+
+	items := make([]ObjectItem, 0, limit)
+	exhausted := false
+
+	for len(items) < limit {
+		if ctx.Err() != nil {
+			return ListResult{}, ctx.Err()
+		}
+		if !entry.iter.Next() {
+			exhausted = true
+			break
+		}
+		obj := entry.iter.Object()
+		attrs, err := obj.Attrs(ctx)
+		if err != nil {
+			b.dropCursor(token)
+			slog.Info("b2.ListObjects", "bucket", b.b.Name(), "prefix", prefix, "duration_ms", time.Since(start).Milliseconds(), "err", err)
+			return ListResult{}, err
+		}
+		item := ObjectItem{
+			Name:            obj.Name(),
+			FileID:          obj.ID(),
+			ContentType:     attrs.ContentType,
+			Size:            attrs.Size,
+			UploadTimestamp: attrs.UploadTimestamp.UnixMilli(),
+			IsFolder:        attrs.Status == b2.Folder,
+		}
+		items = append(items, item)
+	}
+
+	if err := entry.iter.Err(); err != nil {
+		b.dropCursor(token)
+		slog.Info("b2.ListObjects", "bucket", b.b.Name(), "prefix", prefix, "duration_ms", time.Since(start).Milliseconds(), "err", err)
+		return ListResult{}, err
+	}
+
+	nextCursor := token
+	if exhausted {
+		b.dropCursor(token)
+		nextCursor = ""
+	}
+
+	slog.Info("b2.ListObjects", "bucket", b.b.Name(), "prefix", prefix, "count", len(items), "has_more", nextCursor != "", "duration_ms", time.Since(start).Milliseconds())
+	return ListResult{
+		Items:      items,
+		NextCursor: nextCursor,
+	}, nil
+}
+
+func (b *blazerBucket) evictExpiredLocked() {
+	now := time.Now()
+	for k, v := range b.iters {
+		if now.After(v.expiresAt) {
+			v.cancel()
+			delete(b.iters, k)
+		}
+	}
+}
+
+func (b *blazerBucket) dropCursor(token string) {
+	b.mu.Lock()
+	if entry, ok := b.iters[token]; ok {
+		entry.cancel()
+		delete(b.iters, token)
+	}
+	b.mu.Unlock()
+}
+
+func (b *blazerBucket) NewWriter(ctx context.Context, key string, chunkSize, concurrentUploads int) Writer {
+	var opts []b2.WriterOption
+	if cb := progressFromContext(ctx); cb != nil {
+		opts = append(opts, b2.WithProgress(cb))
+	}
+	var cancelMu sync.Mutex
+	var cancelFn context.CancelFunc
+	opts = append(opts, b2.WithCancelOnError(func() context.Context {
+		c, fn := context.WithTimeout(context.Background(), 30*time.Second)
+		cancelMu.Lock()
+		cancelFn = fn
+		cancelMu.Unlock()
+		return c
+	}, func(err error) {
+		cancelMu.Lock()
+		fn := cancelFn
+		cancelMu.Unlock()
+		if fn != nil {
+			fn()
+		}
+		if err != nil {
+			slog.Warn("b2.CancelLargeFile on error failed", "bucket", b.b.Name(), "key", key, "err", err)
+		}
+	}))
+	w := b.b.Object(key).NewWriter(ctx, opts...)
+	if chunkSize > 0 {
+		w.ChunkSize = chunkSize
+	}
+	if concurrentUploads > 0 {
+		w.ConcurrentUploads = concurrentUploads
+	}
+	return w
+}
+
+func (b *blazerBucket) NewReader(ctx context.Context, key string) (Reader, error) {
+	return b.b.Object(key).NewReader(ctx), nil
+}
+
+func (b *blazerBucket) DeleteObject(ctx context.Context, key, fileID string) error {
+	start := time.Now()
+	var err error
+	if fileID != "" {
+		// Locate the exact listed file version so older versions remain untouched.
+		iter := b.b.List(ctx, b2.ListPrefix(key), b2.ListHidden())
+		found := false
+		for iter.Next() {
+			obj := iter.Object()
+			if obj.Name() == key && obj.ID() == fileID {
+				err = obj.Delete(ctx)
+				found = true
+				break
+			}
+		}
+		if !found && iter.Err() != nil {
+			err = iter.Err()
+		} else if !found {
+			err = fmt.Errorf("object %q (fileID %s) not found", key, fileID)
+		}
+	} else {
+		err = b.b.Object(key).Delete(ctx)
+	}
+	slog.Info("b2.Object.Delete", "bucket", b.b.Name(), "key", key, "file_id", fileID, "duration_ms", time.Since(start).Milliseconds(), "err", err)
+	return err
+}
