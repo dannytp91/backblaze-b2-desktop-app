@@ -16,7 +16,7 @@
               v-model:value="form.appKey"
               type="password"
               show-password-on="click"
-              placeholder="Stored exclusively in macOS Keychain"
+              placeholder="Stored exclusively in OS keyring"
             />
           </n-form-item-gi>
           <n-form-item-gi :span="2">
@@ -79,12 +79,12 @@
     <n-modal
       v-model:show="reauthModal.open"
       preset="card"
-      title="Credentials missing from Keychain — re-authenticate"
+      title="Credentials missing from OS keyring — re-authenticate"
       style="width: 480px"
     >
       <n-space vertical :size="12">
         <n-text>
-          The Keychain entry for <strong>{{ reauthModal.label }}</strong> could not be found.
+          The OS keyring entry for <strong>{{ reauthModal.label }}</strong> could not be found.
           Re-enter its B2 credentials below or remove the stale account record.
         </n-text>
         <n-input v-model:value="reauthModal.keyId" placeholder="Key ID" />

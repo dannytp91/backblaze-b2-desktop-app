@@ -1,4 +1,4 @@
-name: Build & Test (macOS)
+name: Build & Package (macOS, Linux, Windows)
 
 on:
   push:
@@ -66,6 +66,7 @@ jobs:
 
   package-macos:
     runs-on: macos-15-intel
+    needs: [test]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -97,3 +98,118 @@ jobs:
         run: |
           export PATH="$(go env GOPATH)/bin:$PATH"
           wails3 package
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: b2desktop-macos
+          path: bin/b2desktop.app
+          if-no-files-found: error
+
+  package-linux:
+    runs-on: ubuntu-latest
+    needs: [test]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install GTK4 and WebKitGTK 6.0 dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev pkg-config
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Install Wails v3 CLI
+        run: go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
+
+      - name: Install frontend dependencies
+        run: pnpm --dir frontend install --frozen-lockfile
+
+      - name: Package Linux (.deb and .rpm)
+        run: |
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          wails3 task linux:create:deb
+          wails3 task linux:create:rpm
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: b2desktop-linux
+          path: |
+            bin/*.deb
+            bin/*.rpm
+          if-no-files-found: error
+
+  package-windows:
+    runs-on: windows-latest
+    needs: [test, test-windows]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Install Wails v3 CLI
+        run: go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
+
+      - name: Ensure NSIS is on PATH
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            $nsisDir = "C:\Program Files (x86)\NSIS"
+            if (Test-Path "$nsisDir\makensis.exe") {
+              echo $nsisDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            } else {
+              choco install nsis -y
+              echo $nsisDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+
+      - name: Install frontend dependencies
+        run: pnpm --dir frontend install --frozen-lockfile
+
+      - name: Package Windows NSIS installer
+        shell: pwsh
+        run: |
+          $env:PATH = "$(go env GOPATH)\bin;$env:PATH"
+          wails3 package
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: b2desktop-windows
+          path: |
+            bin/b2desktop.exe
+            bin/*installer*.exe
+          if-no-files-found: error
