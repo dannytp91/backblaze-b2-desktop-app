@@ -137,6 +137,7 @@ const menuOptions: MenuOption[] = [
   { label: "Buckets", key: "/buckets" },
   { label: "Search & Tags", key: "/search" },
   { label: "Transfers", key: "/transfers" },
+  { label: "SDK Diagnostics", key: "/diagnostics" },
   { label: "Database Setup", key: "/db-setup" },
 ];
 

@@ -2,8 +2,8 @@
 
 *   **SDK Version:** `github.com/Backblaze/blazer v0.11.0`
 *   **Wails CLI / SDK Version:** `github.com/wailsapp/wails/v3 v3.1.0`
-*   **Go Toolchain:** `go1.27.4` (`darwin/arm64`)
-*   **Last Updated:** 2026-12-08 (Phase 3 / Stage 1B)
+*   **Go Toolchain:** `go1.26.10` (`darwin`, `linux`, `windows`)
+*   **Last Updated:** 2026-12-09 (Stage 2 Complete — 2A–2D & Diagnostics)
 
 ## Open Question Verification
 
@@ -50,3 +50,19 @@
 *   **Pending Manual Real-Bucket Smoke Tests:**
     1. Verify `Client.Bucket(ctx, default_bucket)` with a real bucket-scoped B2 key lacking `listBuckets` (OQ3 runtime check).
     2. Cancel a >100 MB upload mid-flight and confirm zero unfinished large-file parts remain in the Backblaze Web Console (OQ2 runtime check).
+    3. Run the opt-in live B2 Tier 3 smoke test against a test bucket:
+       ```bash
+       B2DESKTOP_LIVE_KEY_ID="..." B2DESKTOP_LIVE_APP_KEY="..." B2DESKTOP_LIVE_BUCKET="..." \
+         go test -v ./internal/b2svc -run TestLiveB2_Tier3PreflightAndDeepIndex
+       ```
+
+## Stage 2 Implementation Notes (2A–2D & Wrap-up)
+
+*   **Progressive Search & Tagging (Stage 2A + 2D):** Because Backblaze B2 has no server-side full-text search or tag index, `SearchService` pairs PostgreSQL `tsvector`/GIN indexing with three progressive tiers:
+    *   **Tier 1 (Zero extra egress):** Indexes object names, paths, MIME types, sizes, and deterministic rule tags (`RuleTagger`) during normal `FileService.ListObjects` browsing.
+    *   **Tier 2 (Zero extra egress):** Extracts searchable text/metadata from local files during uploads/downloads (`TransferService`) and external edits (`EditService`).
+    *   **Tier 3 (Explicit opt-in):** `PreflightDeepIndex` walks prefix metadata via `Bucket.ListObjects` (capped at 2,000 objects, 10 MB/file limit) and displays estimated Class B transactions and egress cost before `StartDeepIndex` streams eligible files via `Bucket.NewReader` with context cancellation.
+*   **Pure-Go Content Extractors (Stage 2D):** `internal/tagging/extract.go` extracts plain text, DOCX (`word/document.xml`), PDF (uncompressed + FlateDecode streams, literal strings, ToUnicode CMap `beginbfchar`/`beginbfrange` hex decoding, `/Encrypt` guard), and JPEG EXIF (`Make`, `Model`, `Date`, `DateTaken`, `Description`, `Artist`) using only the Go standard library.
+*   **External Editor & Conflict Guard (Stage 2B):** `EditService` downloads objects into PID-tagged temp directories (`b2desktop-edit-pid<PID>-...`), watches local SHA1 changes, and re-lists the remote object's current `FileID` before re-uploading so concurrent remote edits surface a conflict prompt instead of silently overwriting. Orphaned temp directories from dead PIDs are cleaned up cross-platform (`proc_unix.go` / `proc_windows.go`) at startup.
+*   **Cross-Platform Packaging & CI (Stage 2C):** Wails v3.1.0 builds and packages cleanly across macOS (`.app`), Linux (`.deb`/`.rpm` via GTK4 + WebKitGTK 6.0), and Windows (NSIS installer with `CGO_ENABLED=0`) in `.github/workflows/build.yml`.
+*   **In-App SDK Diagnostics:** `DiagnosticsService` + `DiagnosticsView.vue` expose live runtime/SDK version metadata, OS keyring backend, capability workarounds, and a direct link to the Backblaze Web Console for deferred control-plane features (App Key CRUD, CORS, Lifecycle Rules).

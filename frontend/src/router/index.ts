@@ -6,6 +6,7 @@ import BucketsView from "../views/BucketsView.vue";
 import BrowserView from "../views/BrowserView.vue";
 import TransfersView from "../views/TransfersView.vue";
 import SearchView from "../views/SearchView.vue";
+import DiagnosticsView from "../views/DiagnosticsView.vue";
 
 const router = createRouter({
   history: createWebHashHistory(),
@@ -17,6 +18,7 @@ const router = createRouter({
     { path: "/browser/:bucket", name: "browser", component: BrowserView, props: true },
     { path: "/search", name: "search", component: SearchView },
     { path: "/transfers", name: "transfers", component: TransfersView },
+    { path: "/diagnostics", name: "diagnostics", component: DiagnosticsView },
   ],
 });
 

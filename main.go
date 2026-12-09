@@ -88,6 +88,7 @@ func main() {
 		}
 	})
 	defer searchService.Shutdown()
+	diagnosticsService := b2svc.NewDiagnosticsService(authService)
 	editService := b2svc.NewEditService(authService, nil, func(dto b2svc.EditSessionDTO) {
 		if app != nil {
 			app.Event.Emit("edit:changed", dto)
@@ -132,6 +133,7 @@ func main() {
 			application.NewService(transferService),
 			application.NewService(searchService),
 			application.NewService(editService),
+			application.NewService(diagnosticsService),
 		},
 		Assets: application.AssetOptions{
 			Handler: application.AssetFileServerFS(assets),

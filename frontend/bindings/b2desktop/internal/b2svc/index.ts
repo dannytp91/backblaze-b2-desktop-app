@@ -4,6 +4,7 @@
 import * as AuthService from "./authservice.js";
 import * as BucketService from "./bucketservice.js";
 import * as DbService from "./dbservice.js";
+import * as DiagnosticsService from "./diagnosticsservice.js";
 import * as EditService from "./editservice.js";
 import * as FileService from "./fileservice.js";
 import * as SearchService from "./searchservice.js";
@@ -12,6 +13,7 @@ export {
     AuthService,
     BucketService,
     DbService,
+    DiagnosticsService,
     EditService,
     FileService,
     SearchService,
@@ -26,9 +28,11 @@ export type {
     DbStatusDTO,
     DeepIndexPreflightDTO,
     DeepIndexStatusDTO,
+    DiagnosticsReportDTO,
     EditSessionDTO,
     FileIndexer,
     IndexedFileDTO,
+    SDKCapabilityDTO,
     TagCountDTO,
     TransferDTO
 } from "./models.js";
