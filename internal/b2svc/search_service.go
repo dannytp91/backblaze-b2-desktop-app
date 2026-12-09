@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"math"
 	"strings"
+	"sync"
 	"time"
 
 	"b2desktop/internal/b2client"
@@ -14,6 +17,43 @@ import (
 
 	"github.com/google/uuid"
 )
+
+const (
+	maxDeepIndexScanFiles = 2000
+	b2EgressRatePerGB     = 0.01
+)
+
+// DeepIndexEventEmitter publishes Tier 3 deep-index progress updates to the frontend.
+type DeepIndexEventEmitter func(DeepIndexStatusDTO)
+
+// DeepIndexPreflightDTO summarizes the estimated B2 Class B and egress impact before a Tier 3 scan.
+type DeepIndexPreflightDTO struct {
+	Bucket                      string  `json:"bucket"`
+	Prefix                      string  `json:"prefix"`
+	TotalObjects                int     `json:"totalObjects"`
+	EligibleFiles               int     `json:"eligibleFiles"`
+	SkippedFiles                int     `json:"skippedFiles"`
+	TotalDownloadBytes          int64   `json:"totalDownloadBytes"`
+	EstimatedClassBTransactions int     `json:"estimatedClassBTransactions"`
+	EstimatedEgressCostUSD      float64 `json:"estimatedEgressCostUsd"`
+	MaxFileSizeBytes            int64   `json:"maxFileSizeBytes"`
+	Truncated                   bool    `json:"truncated"`
+}
+
+// DeepIndexStatusDTO reports live progress of an opt-in Tier 3 deep-index run.
+type DeepIndexStatusDTO struct {
+	Active          bool   `json:"active"`
+	Bucket          string `json:"bucket"`
+	Prefix          string `json:"prefix"`
+	Status          string `json:"status"`
+	ProcessedFiles  int    `json:"processedFiles"`
+	TotalFiles      int    `json:"totalFiles"`
+	IndexedFiles    int    `json:"indexedFiles"`
+	DownloadedBytes int64  `json:"downloadedBytes"`
+	TotalBytes      int64  `json:"totalBytes"`
+	CurrentFile     string `json:"currentFile"`
+	Error           string `json:"error"`
+}
 
 // SearchRepository is the persistence subset SearchService needs (satisfied by *db.SearchRepo).
 type SearchRepository interface {
@@ -51,21 +91,29 @@ type TagCountDTO struct {
 	Count int    `json:"count"`
 }
 
-// SearchService exposes PostgreSQL full-text search and tag management to the frontend.
+// SearchService exposes PostgreSQL full-text search, tag management, and opt-in Tier 3 deep indexing.
 type SearchService struct {
 	repo    SearchRepository
 	session SessionProvider
 	tagger  tagging.Tagger
+	emit    DeepIndexEventEmitter
+
+	deepMu     sync.Mutex
+	deepCancel context.CancelFunc
+	deepStatus DeepIndexStatusDTO
+	deepWg     sync.WaitGroup
 }
 
-func NewSearchService(repo SearchRepository, session SessionProvider, tagger tagging.Tagger) *SearchService {
+func NewSearchService(repo SearchRepository, session SessionProvider, tagger tagging.Tagger, emit DeepIndexEventEmitter) *SearchService {
 	if tagger == nil {
 		tagger = tagging.NewRuleTagger()
 	}
 	return &SearchService{
-		repo:    repo,
-		session: session,
-		tagger:  tagger,
+		repo:       repo,
+		session:    session,
+		tagger:     tagger,
+		emit:       emit,
+		deepStatus: DeepIndexStatusDTO{Status: "idle"},
 	}
 }
 
@@ -197,4 +245,289 @@ func (s *SearchService) RemoveIndexedFile(ctx context.Context, accountID uuid.UU
 	if err := s.repo.DeleteFile(ctx, accountID, bucket, key); err != nil {
 		slog.Warn("index delete failed", "bucket", bucket, "key", key, "err", err)
 	}
+}
+
+// PreflightDeepIndex scans bucket/prefix metadata (zero object downloads) and estimates
+// the B2 Class B transactions and egress cost for an opt-in Tier 3 deep-index run.
+func (s *SearchService) PreflightDeepIndex(bucket, prefix string) (DeepIndexPreflightDTO, error) {
+	bucket = strings.TrimSpace(bucket)
+	prefix = strings.TrimSpace(prefix)
+	if bucket == "" {
+		return DeepIndexPreflightDTO{}, errors.New("bucket name is required")
+	}
+	ctx := context.Background()
+	_, client, err := s.session.ActiveSession(ctx)
+	if err != nil {
+		return DeepIndexPreflightDTO{}, err
+	}
+	bkt, err := client.Bucket(ctx, bucket)
+	if err != nil {
+		return DeepIndexPreflightDTO{}, err
+	}
+	scan, err := scanPrefixObjects(ctx, bkt, prefix)
+	if err != nil {
+		return DeepIndexPreflightDTO{}, err
+	}
+	costUSD := (float64(scan.eligibleBytes) / 1e9) * b2EgressRatePerGB
+	costUSD = math.Round(costUSD*10000) / 10000
+	return DeepIndexPreflightDTO{
+		Bucket:                      bucket,
+		Prefix:                      prefix,
+		TotalObjects:                scan.totalObjects,
+		EligibleFiles:               len(scan.eligible),
+		SkippedFiles:                scan.skipped,
+		TotalDownloadBytes:          scan.eligibleBytes,
+		EstimatedClassBTransactions: len(scan.eligible),
+		EstimatedEgressCostUSD:      costUSD,
+		MaxFileSizeBytes:            tagging.MaxDeepIndexFileSize,
+		Truncated:                   scan.truncated,
+	}, nil
+}
+
+// StartDeepIndex begins an opt-in, cancellable Tier 3 content indexing job for bucket/prefix.
+func (s *SearchService) StartDeepIndex(bucket, prefix string) (DeepIndexStatusDTO, error) {
+	bucket = strings.TrimSpace(bucket)
+	prefix = strings.TrimSpace(prefix)
+	if bucket == "" {
+		return DeepIndexStatusDTO{}, errors.New("bucket name is required")
+	}
+
+	s.deepMu.Lock()
+	if s.deepStatus.Active {
+		s.deepMu.Unlock()
+		return DeepIndexStatusDTO{}, errors.New("deep index is already running")
+	}
+	s.deepMu.Unlock()
+
+	ctx := context.Background()
+	acct, client, err := s.session.ActiveSession(ctx)
+	if err != nil {
+		return DeepIndexStatusDTO{}, err
+	}
+	bkt, err := client.Bucket(ctx, bucket)
+	if err != nil {
+		return DeepIndexStatusDTO{}, err
+	}
+	scan, err := scanPrefixObjects(ctx, bkt, prefix)
+	if err != nil {
+		return DeepIndexStatusDTO{}, err
+	}
+
+	if len(scan.eligible) == 0 {
+		done := DeepIndexStatusDTO{
+			Active:     false,
+			Bucket:     bucket,
+			Prefix:     prefix,
+			Status:     "completed",
+			TotalFiles: 0,
+		}
+		s.deepMu.Lock()
+		s.deepStatus = done
+		s.deepMu.Unlock()
+		s.emitDeepStatus(done)
+		return done, nil
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	initial := DeepIndexStatusDTO{
+		Active:     true,
+		Bucket:     bucket,
+		Prefix:     prefix,
+		Status:     "running",
+		TotalFiles: len(scan.eligible),
+		TotalBytes: scan.eligibleBytes,
+	}
+	s.deepMu.Lock()
+	if s.deepStatus.Active {
+		s.deepMu.Unlock()
+		cancel()
+		return DeepIndexStatusDTO{}, errors.New("deep index is already running")
+	}
+	s.deepCancel = cancel
+	s.deepStatus = initial
+	s.deepWg.Add(1)
+	s.deepMu.Unlock()
+
+	s.emitDeepStatus(initial)
+
+	go s.runDeepIndex(runCtx, acct.ID, bucket, bkt, scan.eligible)
+	return initial, nil
+}
+
+// CancelDeepIndex cancels an active Tier 3 deep-index run.
+func (s *SearchService) CancelDeepIndex() error {
+	s.deepMu.Lock()
+	cancel := s.deepCancel
+	s.deepMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	return nil
+}
+
+// GetDeepIndexStatus returns the latest Tier 3 deep-index status snapshot.
+func (s *SearchService) GetDeepIndexStatus() DeepIndexStatusDTO {
+	s.deepMu.Lock()
+	defer s.deepMu.Unlock()
+	return s.deepStatus
+}
+
+// Shutdown cancels any active deep-index worker and waits for it to exit.
+func (s *SearchService) Shutdown() {
+	_ = s.CancelDeepIndex()
+	s.deepWg.Wait()
+}
+
+func (s *SearchService) runDeepIndex(ctx context.Context, accountID uuid.UUID, bucket string, bkt b2client.Bucket, items []b2client.ObjectItem) {
+	defer s.deepWg.Done()
+
+	lastEmit := time.Now()
+	var processed, indexed int
+	var downloaded int64
+
+	for _, item := range items {
+		if ctx.Err() != nil {
+			s.finishDeepIndex("canceled", processed, indexed, downloaded, "", "")
+			return
+		}
+
+		s.updateDeepProgress(processed, indexed, downloaded, item.Name, &lastEmit, false)
+
+		rc, err := bkt.NewReader(ctx, item.Name)
+		if err != nil {
+			if ctx.Err() != nil {
+				s.finishDeepIndex("canceled", processed, indexed, downloaded, "", "")
+				return
+			}
+			slog.Warn("tier3 deep index download failed", "bucket", bucket, "key", item.Name, "err", err)
+			processed++
+			continue
+		}
+		data, readErr := io.ReadAll(io.LimitReader(rc, tagging.MaxDeepIndexFileSize))
+		_ = rc.Close()
+		if readErr != nil {
+			if ctx.Err() != nil {
+				s.finishDeepIndex("canceled", processed, indexed, downloaded, "", "")
+				return
+			}
+			slog.Warn("tier3 deep index read failed", "bucket", bucket, "key", item.Name, "err", readErr)
+			processed++
+			continue
+		}
+
+		downloaded += int64(len(data))
+		extracted := tagging.ExtractContentFromBytes(item.Name, data, tagging.MaxExtractBytes)
+		ruleTags := s.tagger.Tag(item.Name, item.ContentType, item.Size)
+		var ts *time.Time
+		if item.UploadTimestamp > 0 {
+			t := time.UnixMilli(item.UploadTimestamp).UTC()
+			ts = &t
+		}
+		if _, err := s.repo.UpsertFile(ctx, db.IndexedFile{
+			AccountID:       accountID,
+			BucketName:      bucket,
+			ObjectKey:       item.Name,
+			FileID:          item.FileID,
+			ContentType:     item.ContentType,
+			SizeBytes:       item.Size,
+			UploadTimestamp: ts,
+			ExtractedText:   extracted,
+		}, ruleTags); err != nil {
+			slog.Warn("tier3 deep index upsert failed", "bucket", bucket, "key", item.Name, "err", err)
+		} else {
+			indexed++
+		}
+		processed++
+		s.updateDeepProgress(processed, indexed, downloaded, item.Name, &lastEmit, false)
+	}
+
+	s.finishDeepIndex("completed", processed, indexed, downloaded, "", "")
+}
+
+func (s *SearchService) updateDeepProgress(processed, indexed int, downloaded int64, currentFile string, lastEmit *time.Time, force bool) {
+	s.deepMu.Lock()
+	s.deepStatus.ProcessedFiles = processed
+	s.deepStatus.IndexedFiles = indexed
+	s.deepStatus.DownloadedBytes = downloaded
+	s.deepStatus.CurrentFile = currentFile
+	snap := s.deepStatus
+	s.deepMu.Unlock()
+
+	if force || time.Since(*lastEmit) >= 250*time.Millisecond {
+		*lastEmit = time.Now()
+		s.emitDeepStatus(snap)
+	}
+}
+
+func (s *SearchService) finishDeepIndex(status string, processed, indexed int, downloaded int64, currentFile, errMsg string) {
+	s.deepMu.Lock()
+	s.deepCancel = nil
+	s.deepStatus.Active = false
+	s.deepStatus.Status = status
+	s.deepStatus.ProcessedFiles = processed
+	s.deepStatus.IndexedFiles = indexed
+	s.deepStatus.DownloadedBytes = downloaded
+	s.deepStatus.CurrentFile = currentFile
+	s.deepStatus.Error = errMsg
+	snap := s.deepStatus
+	s.deepMu.Unlock()
+	s.emitDeepStatus(snap)
+}
+
+func (s *SearchService) emitDeepStatus(dto DeepIndexStatusDTO) {
+	if s.emit != nil {
+		s.emit(dto)
+	}
+}
+
+type prefixScanResult struct {
+	totalObjects  int
+	eligible      []b2client.ObjectItem
+	eligibleBytes int64
+	skipped       int
+	truncated     bool
+}
+
+func scanPrefixObjects(ctx context.Context, bkt b2client.Bucket, prefix string) (prefixScanResult, error) {
+	var res prefixScanResult
+	queue := []string{prefix}
+	visited := map[string]bool{prefix: true}
+
+	for len(queue) > 0 {
+		curPrefix := queue[0]
+		queue = queue[1:]
+
+		cursor := ""
+		for {
+			page, err := bkt.ListObjects(ctx, curPrefix, cursor, 1000)
+			if err != nil {
+				return prefixScanResult{}, err
+			}
+			for _, item := range page.Items {
+				if item.IsFolder {
+					if !visited[item.Name] {
+						visited[item.Name] = true
+						queue = append(queue, item.Name)
+					}
+					continue
+				}
+				res.totalObjects++
+				if tagging.IsDeepIndexable(item.Name) && item.Size >= 0 && item.Size <= tagging.MaxDeepIndexFileSize {
+					res.eligible = append(res.eligible, item)
+					res.eligibleBytes += item.Size
+				} else {
+					res.skipped++
+				}
+				if res.totalObjects >= maxDeepIndexScanFiles {
+					res.truncated = true
+					return res, nil
+				}
+			}
+			if page.NextCursor == "" {
+				break
+			}
+			cursor = page.NextCursor
+		}
+	}
+	return res, nil
 }

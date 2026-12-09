@@ -14,6 +14,7 @@ declare module "@wailsio/runtime" {
         interface CustomEvents {
             "db:status": b2svc$0.DbStatusDTO;
             "edit:changed": b2svc$0.EditSessionDTO;
+            "search:deepindex": b2svc$0.DeepIndexStatusDTO;
             "transfer:updated": b2svc$0.TransferDTO;
         }
     }

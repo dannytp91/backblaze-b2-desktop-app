@@ -24,6 +24,8 @@ export type {
     ActiveTransferChecker,
     AddAccountRequest,
     DbStatusDTO,
+    DeepIndexPreflightDTO,
+    DeepIndexStatusDTO,
     EditSessionDTO,
     FileIndexer,
     IndexedFileDTO,

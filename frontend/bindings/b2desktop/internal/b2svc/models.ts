@@ -48,6 +48,39 @@ export interface DbStatusDTO {
 }
 
 /**
+ * DeepIndexPreflightDTO summarizes the estimated B2 Class B and egress impact before a Tier 3 scan.
+ */
+export interface DeepIndexPreflightDTO {
+    "bucket": string;
+    "prefix": string;
+    "totalObjects": number;
+    "eligibleFiles": number;
+    "skippedFiles": number;
+    "totalDownloadBytes": number;
+    "estimatedClassBTransactions": number;
+    "estimatedEgressCostUsd": number;
+    "maxFileSizeBytes": number;
+    "truncated": boolean;
+}
+
+/**
+ * DeepIndexStatusDTO reports live progress of an opt-in Tier 3 deep-index run.
+ */
+export interface DeepIndexStatusDTO {
+    "active": boolean;
+    "bucket": string;
+    "prefix": string;
+    "status": string;
+    "processedFiles": number;
+    "totalFiles": number;
+    "indexedFiles": number;
+    "downloadedBytes": number;
+    "totalBytes": number;
+    "currentFile": string;
+    "error": string;
+}
+
+/**
  * EditSessionDTO describes an active local external-editor session for a B2 object.
  */
 export interface EditSessionDTO {

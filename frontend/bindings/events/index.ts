@@ -19,6 +19,11 @@ export const DbStatus = "db:status";
 export const EditChanged = "edit:changed";
 
 /**
+ * Name of the custom event "search:deepindex".
+ */
+export const SearchDeepindex = "search:deepindex";
+
+/**
  * Name of the custom event "transfer:updated".
  */
 export const TransferUpdated = "transfer:updated";

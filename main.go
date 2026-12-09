@@ -24,6 +24,7 @@ func init() {
 	application.RegisterEvent[b2svc.DbStatusDTO]("db:status")
 	application.RegisterEvent[b2svc.TransferDTO]("transfer:updated")
 	application.RegisterEvent[b2svc.EditSessionDTO]("edit:changed")
+	application.RegisterEvent[b2svc.DeepIndexStatusDTO]("search:deepindex")
 }
 
 type wailsDialogPicker struct {
@@ -81,7 +82,12 @@ func main() {
 	authService := b2svc.NewAuthService(store.Accounts(), creds.NewKeyringStore(), b2client.NewBlazerFactory())
 	bucketService := b2svc.NewBucketService(authService)
 	fileService := b2svc.NewFileService(authService)
-	searchService := b2svc.NewSearchService(store.Search(), authService, tagging.NewRuleTagger())
+	searchService := b2svc.NewSearchService(store.Search(), authService, tagging.NewRuleTagger(), func(dto b2svc.DeepIndexStatusDTO) {
+		if app != nil {
+			app.Event.Emit("search:deepindex", dto)
+		}
+	})
+	defer searchService.Shutdown()
 	editService := b2svc.NewEditService(authService, nil, func(dto b2svc.EditSessionDTO) {
 		if app != nil {
 			app.Event.Emit("edit:changed", dto)
