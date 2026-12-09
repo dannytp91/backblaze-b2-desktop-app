@@ -23,6 +23,7 @@ var assets embed.FS
 func init() {
 	application.RegisterEvent[b2svc.DbStatusDTO]("db:status")
 	application.RegisterEvent[b2svc.TransferDTO]("transfer:updated")
+	application.RegisterEvent[b2svc.EditSessionDTO]("edit:changed")
 }
 
 type wailsDialogPicker struct {
@@ -81,6 +82,13 @@ func main() {
 	bucketService := b2svc.NewBucketService(authService)
 	fileService := b2svc.NewFileService(authService)
 	searchService := b2svc.NewSearchService(store.Search(), authService, tagging.NewRuleTagger())
+	editService := b2svc.NewEditService(authService, nil, func(dto b2svc.EditSessionDTO) {
+		if app != nil {
+			app.Event.Emit("edit:changed", dto)
+		}
+	})
+	defer editService.Shutdown()
+	editService.SetIndexer(searchService)
 	transferService := b2svc.NewTransferService(
 		store.Transfers(),
 		authService,
@@ -116,6 +124,7 @@ func main() {
 			application.NewService(fileService),
 			application.NewService(transferService),
 			application.NewService(searchService),
+			application.NewService(editService),
 		},
 		Assets: application.AssetOptions{
 			Handler: application.AssetFileServerFS(assets),
