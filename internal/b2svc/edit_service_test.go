@@ -3,6 +3,7 @@ package b2svc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"sync"
@@ -111,9 +112,13 @@ func TestEditService_WatchDetectConflictAndReupload(t *testing.T) {
 
 func TestEditService_CleanupOrphanedTempDirs(t *testing.T) {
 	root := t.TempDir()
-	orphanDir, err := os.MkdirTemp(root, editTempDirPrefix+"orphan-")
+	orphanDeadPID, err := os.MkdirTemp(root, editTempDirPrefix+"pid99999999-orphan-")
 	if err != nil {
-		t.Fatalf("create orphan dir: %v", err)
+		t.Fatalf("create dead-pid dir: %v", err)
+	}
+	livePIDDir, err := os.MkdirTemp(root, fmt.Sprintf("%spid%d-live-", editTempDirPrefix, os.Getpid()))
+	if err != nil {
+		t.Fatalf("create live-pid dir: %v", err)
 	}
 	unrelatedDir, err := os.MkdirTemp(root, "other-app-")
 	if err != nil {
@@ -124,8 +129,11 @@ func TestEditService_CleanupOrphanedTempDirs(t *testing.T) {
 	svc.tempRoot = root
 	svc.CleanupOrphanedTempDirs()
 
-	if _, err := os.Stat(orphanDir); !os.IsNotExist(err) {
-		t.Fatalf("expected orphaned edit dir removed, stat err=%v", err)
+	if _, err := os.Stat(orphanDeadPID); !os.IsNotExist(err) {
+		t.Fatalf("expected dead-PID orphan dir removed, stat err=%v", err)
+	}
+	if _, err := os.Stat(livePIDDir); err != nil {
+		t.Fatalf("live-PID edit dir must be preserved, err=%v", err)
 	}
 	if _, err := os.Stat(unrelatedDir); err != nil {
 		t.Fatalf("unrelated temp dir should remain untouched, err=%v", err)

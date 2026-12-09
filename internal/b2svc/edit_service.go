@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -106,7 +107,7 @@ func NewEditService(session SessionProvider, opener FileOpener, emit EditEventEm
 	}
 }
 
-// CleanupOrphanedTempDirs removes leftover b2desktop-edit-* directories from prior crashes or force-quits.
+// CleanupOrphanedTempDirs removes leftover b2desktop-edit-* directories whose owner process is no longer alive.
 func (s *EditService) CleanupOrphanedTempDirs() {
 	entries, err := os.ReadDir(s.tempRoot)
 	if err != nil {
@@ -123,12 +124,31 @@ func (s *EditService) CleanupOrphanedTempDirs() {
 		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), editTempDirPrefix) {
 			continue
 		}
+		if pid, ok := parseEditTempDirPID(entry.Name()); ok && processAlive(pid) {
+			continue
+		}
 		fullPath := filepath.Join(s.tempRoot, entry.Name())
 		if activeDirs[fullPath] {
 			continue
 		}
 		_ = os.RemoveAll(fullPath)
 	}
+}
+
+func parseEditTempDirPID(name string) (int, bool) {
+	rest, ok := strings.CutPrefix(name, editTempDirPrefix+"pid")
+	if !ok {
+		return 0, false
+	}
+	pidStr, _, ok := strings.Cut(rest, "-")
+	if !ok {
+		return 0, false
+	}
+	pid, err := strconv.Atoi(pidStr)
+	if err != nil || pid <= 0 {
+		return 0, false
+	}
+	return pid, true
 }
 
 // SetIndexer attaches an optional Tier 2 indexer invoked after a successful re-upload.
@@ -166,7 +186,7 @@ func (s *EditService) OpenForEdit(bucket, key, fileID string) (EditSessionDTO, e
 	defer reader.Close()
 
 	id := uuid.NewString()
-	tempDir, err := os.MkdirTemp(s.tempRoot, editTempDirPrefix+id+"-")
+	tempDir, err := os.MkdirTemp(s.tempRoot, fmt.Sprintf("%spid%d-%s-", editTempDirPrefix, os.Getpid(), id))
 	if err != nil {
 		return EditSessionDTO{}, fmt.Errorf("create temp edit dir: %w", err)
 	}
