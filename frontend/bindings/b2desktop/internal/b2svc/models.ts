@@ -81,6 +81,23 @@ export interface DeepIndexStatusDTO {
 }
 
 /**
+ * DiagnosticsReportDTO summarizes runtime environment, blazer/b2 SDK metadata, and capability notes.
+ */
+export interface DiagnosticsReportDTO {
+    "appVersion": string;
+    "goVersion": string;
+    "os": string;
+    "arch": string;
+    "sdkModule": string;
+    "sdkVersion": string;
+    "keyringBackend": string;
+    "activeAccountLabel": string;
+    "activeAccountScoped": boolean;
+    "webConsoleUrl": string;
+    "capabilities": SDKCapabilityDTO[] | null;
+}
+
+/**
  * EditSessionDTO describes an active local external-editor session for a B2 object.
  */
 export interface EditSessionDTO {
@@ -119,6 +136,19 @@ export interface IndexedFileDTO {
     "uploadTimestamp": number;
     "tags": string[] | null;
     "indexedAt": number;
+}
+
+/**
+ * SDKCapabilityDTO describes how a B2 capability is handled by blazer/b2 and B2 Desktop.
+ */
+export interface SDKCapabilityDTO {
+    "feature": string;
+
+    /**
+     * supported, workaround, console
+     */
+    "status": string;
+    "notes": string;
 }
 
 /**
