@@ -56,11 +56,13 @@ import { useRoute, useRouter } from "vue-router";
 import type { MenuOption } from "naive-ui";
 import { useAppStore } from "./stores/app";
 import { useAccountsStore } from "./stores/accounts";
+import { useTransfersStore } from "./stores/transfers";
 
 const route = useRoute();
 const router = useRouter();
 const appStore = useAppStore();
 const accountsStore = useAccountsStore();
+const transfersStore = useTransfersStore();
 
 const menuOptions: MenuOption[] = [
   { label: "Accounts", key: "/accounts" },
@@ -79,6 +81,7 @@ function onMenuSelect(key: string) {
 }
 
 onMounted(async () => {
+  transfersStore.subscribe();
   if (!appStore.initialized) {
     await appStore.init();
   }

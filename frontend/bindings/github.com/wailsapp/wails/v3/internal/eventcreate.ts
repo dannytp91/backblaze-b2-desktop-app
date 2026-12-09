@@ -6,17 +6,4 @@
 // @ts-ignore: Unused imports
 import { Create as $Create } from "@wailsio/runtime";
 
-// eslint-disable-next-line @typescript-eslint/ban-ts-comment
-// @ts-ignore: Unused imports
-import * as b2svc$0 from "../../../../../b2desktop/internal/b2svc/models.js";
-
-function configure() {
-    Object.freeze(Object.assign($Create.Events, {
-        "db:status": $$createType0,
-    }));
-}
-
-// Private type creation functions
-const $$createType0 = b2svc$0.DbStatusDTO.createFrom;
-
-configure();
+Object.freeze($Create.Events);

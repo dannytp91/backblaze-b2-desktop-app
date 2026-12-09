@@ -13,3 +13,8 @@ import "../github.com/wailsapp/wails/v3/internal/eventcreate.js";
  */
 export const DbStatus = "db:status";
 
+/**
+ * Name of the custom event "transfer:updated".
+ */
+export const TransferUpdated = "transfer:updated";
+

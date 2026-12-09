@@ -21,6 +21,35 @@ var assets embed.FS
 
 func init() {
 	application.RegisterEvent[b2svc.DbStatusDTO]("db:status")
+	application.RegisterEvent[b2svc.TransferDTO]("transfer:updated")
+}
+
+type wailsDialogPicker struct {
+	getApp func() *application.App
+}
+
+func (p *wailsDialogPicker) PickUploadFile() (string, error) {
+	app := p.getApp()
+	if app == nil {
+		return "", nil
+	}
+	return app.Dialog.OpenFile().
+		SetTitle("Select File to Upload").
+		CanChooseFiles(true).
+		CanChooseDirectories(false).
+		PromptForSingleSelection()
+}
+
+func (p *wailsDialogPicker) PickDownloadPath(defaultName string) (string, error) {
+	app := p.getApp()
+	if app == nil {
+		return "", nil
+	}
+	return app.Dialog.SaveFile().
+		SetMessage("Save Downloaded File").
+		SetFilename(defaultName).
+		CanCreateDirectories(true).
+		PromptForSingleSelection()
 }
 
 func main() {
@@ -46,17 +75,32 @@ func main() {
 	})
 	defer store.Close()
 
+	dbService := b2svc.NewDbService(store, "")
+	authService := b2svc.NewAuthService(store.Accounts(), creds.NewKeyringStore(), b2client.NewBlazerFactory())
+	bucketService := b2svc.NewBucketService(authService)
+	fileService := b2svc.NewFileService(authService)
+	transferService := b2svc.NewTransferService(
+		store.Transfers(),
+		authService,
+		&wailsDialogPicker{getApp: func() *application.App { return app }},
+		func(dto b2svc.TransferDTO) {
+			if app != nil {
+				app.Event.Emit("transfer:updated", dto)
+			}
+		},
+		cfg.MaxConcurrentTransfers,
+	)
+	defer transferService.Shutdown()
+
+	authService.SetTransferChecker(transferService)
+	store.OnConnected(transferService.ReconcileStale)
+
 	// Attempt initial DB connection; if unreachable, start in degraded mode (DbSetupView).
 	connectCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	if err := store.Connect(connectCtx, cfg.DatabaseURL); err != nil {
 		slog.Warn("PostgreSQL unreachable at startup; starting in degraded mode", "err", err)
 	}
 	cancel()
-
-	dbService := b2svc.NewDbService(store, "")
-	authService := b2svc.NewAuthService(store.Accounts(), creds.NewKeyringStore(), b2client.NewBlazerFactory())
-	bucketService := b2svc.NewBucketService(authService)
-	fileService := b2svc.NewFileService(authService)
 
 	app = application.New(application.Options{
 		Name:        "B2 Desktop",
@@ -66,6 +110,7 @@ func main() {
 			application.NewService(authService),
 			application.NewService(bucketService),
 			application.NewService(fileService),
+			application.NewService(transferService),
 		},
 		Assets: application.AssetOptions{
 			Handler: application.AssetFileServerFS(assets),

@@ -3,16 +3,12 @@
 
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
-import { Create as $Create } from "@wailsio/runtime";
-
-// eslint-disable-next-line @typescript-eslint/ban-ts-comment
-// @ts-ignore: Unused imports
 import * as uuid$0 from "../../../github.com/google/uuid/models.js";
 
 /**
  * Account represents a non-secret B2 account record in PostgreSQL.
  */
-export class Account {
+export interface Account {
     "ID": uuid$0.UUID;
     "Label": string;
     "KeyIDHint": string;
@@ -20,39 +16,4 @@ export class Account {
     "IsRestricted": boolean;
     "CreatedAt": string;
     "UpdatedAt": string;
-
-    /** Creates a new Account instance. */
-    constructor($$source: Partial<Account> = {}) {
-        if (!("ID" in $$source)) {
-            this["ID"] = "";
-        }
-        if (!("Label" in $$source)) {
-            this["Label"] = "";
-        }
-        if (!("KeyIDHint" in $$source)) {
-            this["KeyIDHint"] = "";
-        }
-        if (!("DefaultBucket" in $$source)) {
-            this["DefaultBucket"] = "";
-        }
-        if (!("IsRestricted" in $$source)) {
-            this["IsRestricted"] = false;
-        }
-        if (!("CreatedAt" in $$source)) {
-            this["CreatedAt"] = "0001-01-01T00:00:00.000Z";
-        }
-        if (!("UpdatedAt" in $$source)) {
-            this["UpdatedAt"] = "0001-01-01T00:00:00.000Z";
-        }
-
-        Object.assign(this, $$source);
-    }
-
-    /**
-     * Creates a new Account instance from a string or object.
-     */
-    static createFrom($$source: any = {}): Account {
-        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
-        return new Account($$parsedSource as Partial<Account>);
-    }
 }

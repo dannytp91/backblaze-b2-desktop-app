@@ -8,7 +8,7 @@
 
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
-import { Call as $Call, CancellablePromise as $CancellablePromise, Create as $Create } from "@wailsio/runtime";
+import { Call as $Call, CancellablePromise as $CancellablePromise } from "@wailsio/runtime";
 
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
@@ -28,10 +28,7 @@ import * as $models from "./models.js";
  * ActiveSession returns the active account record and its authenticated B2 client.
  */
 export function ActiveSession(): $CancellablePromise<[db$0.Account, b2client$0.Client]> {
-    return $Call.ByID(1522218559).then(($result: any) => {
-        $result[0] = $$createType0($result[0]);
-        return $result;
-    });
+    return $Call.ByID(1522218559);
 }
 
 /**
@@ -39,9 +36,7 @@ export function ActiveSession(): $CancellablePromise<[db$0.Account, b2client$0.C
  * (rolling back Keychain on DB failure), and activates the account if none is active.
  */
 export function AddAccount(req: $models.AddAccountRequest): $CancellablePromise<$models.AccountDTO> {
-    return $Call.ByID(3413267737, req).then(($result: any) => {
-        return $$createType1($result);
-    });
+    return $Call.ByID(3413267737, req);
 }
 
 /**
@@ -54,10 +49,8 @@ export function ClientForAccount(accountID: uuid$0.UUID): $CancellablePromise<b2
 /**
  * ListAccounts returns all stored non-secret accounts with active status.
  */
-export function ListAccounts(): $CancellablePromise<$models.AccountDTO[]> {
-    return $Call.ByID(1228891735).then(($result: any) => {
-        return $$createType2($result);
-    });
+export function ListAccounts(): $CancellablePromise<$models.AccountDTO[] | null> {
+    return $Call.ByID(1228891735);
 }
 
 /**
@@ -79,9 +72,7 @@ export function RemoveAccount(id: string): $CancellablePromise<void> {
  * If Keychain credentials are missing, returns CredentialsMissing: true without error (CUJ 2).
  */
 export function SetActiveAccount(id: string): $CancellablePromise<$models.AccountSessionResult> {
-    return $Call.ByID(1197955126, id).then(($result: any) => {
-        return $$createType3($result);
-    });
+    return $Call.ByID(1197955126, id);
 }
 
 /**
@@ -90,9 +81,3 @@ export function SetActiveAccount(id: string): $CancellablePromise<$models.Accoun
 export function SetTransferChecker(checker: $models.ActiveTransferChecker): $CancellablePromise<void> {
     return $Call.ByID(1233712517, checker);
 }
-
-// Private type creation functions
-const $$createType0 = db$0.Account.createFrom;
-const $$createType1 = $models.AccountDTO.createFrom;
-const $$createType2 = $Create.Array($$createType1);
-const $$createType3 = $models.AccountSessionResult.createFrom;

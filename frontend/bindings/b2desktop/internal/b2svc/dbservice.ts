@@ -8,7 +8,7 @@
 
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
-import { Call as $Call, CancellablePromise as $CancellablePromise, Create as $Create } from "@wailsio/runtime";
+import { Call as $Call, CancellablePromise as $CancellablePromise } from "@wailsio/runtime";
 
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
@@ -33,9 +33,7 @@ export function CurrentDSN(): $CancellablePromise<string> {
  * Status returns the current PostgreSQL connection state.
  */
 export function Status(): $CancellablePromise<$models.DbStatusDTO> {
-    return $Call.ByID(4008001717).then(($result: any) => {
-        return $$createType0($result);
-    });
+    return $Call.ByID(4008001717);
 }
 
 /**
@@ -44,6 +42,3 @@ export function Status(): $CancellablePromise<$models.DbStatusDTO> {
 export function TestConnection(dsn: string): $CancellablePromise<void> {
     return $Call.ByID(3269260175, dsn);
 }
-
-// Private type creation functions
-const $$createType0 = $models.DbStatusDTO.createFrom;

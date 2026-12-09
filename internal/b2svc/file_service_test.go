@@ -70,3 +70,43 @@ func TestFileService_PrefixPaginationAndLimitClamping(t *testing.T) {
 		t.Fatalf("clamped len=%d nextCursor=%q, want %d with non-empty cursor", len(clamped.Items), clamped.NextCursor, MaxListLimit)
 	}
 }
+
+func TestFileService_DeleteObjectVersionTargeted(t *testing.T) {
+	repo := newMemAccountRepo()
+	credStore := creds.NewMemoryStore()
+	factory := b2client.NewFakeFactory()
+
+	fc := b2client.NewFakeClient()
+	bkt := fc.AddBucket("docs", "allPrivate")
+	bkt.PutObject(b2client.FakeObject{Name: "report.pdf", FileID: "v1", Data: []byte("old")})
+	bkt.PutObject(b2client.FakeObject{Name: "report.pdf", FileID: "v2", Data: []byte("new")})
+	factory.Register("key-1234", "sec", fc)
+
+	auth := NewAuthService(repo, credStore, factory)
+	if _, err := auth.AddAccount(AddAccountRequest{Label: "Std", KeyID: "key-1234", AppKey: "sec"}); err != nil {
+		t.Fatalf("AddAccount: %v", err)
+	}
+	svc := NewFileService(auth)
+
+	// Missing fileID is rejected.
+	if err := svc.DeleteObject("docs", "report.pdf", ""); err == nil {
+		t.Fatal("expected error when fileID is empty")
+	}
+
+	// Deleting v2 leaves v1 intact.
+	if err := svc.DeleteObject("docs", "report.pdf", "v2"); err != nil {
+		t.Fatalf("DeleteObject(v2) failed: %v", err)
+	}
+	res, err := svc.ListObjects("docs", "", "", 10)
+	if err != nil {
+		t.Fatalf("ListObjects after delete: %v", err)
+	}
+	if len(res.Items) != 1 || res.Items[0].FileID != "v1" {
+		t.Fatalf("expected v1 to remain after deleting v2, got %+v", res.Items)
+	}
+
+	// Deleting unknown fileID propagates error.
+	if err := svc.DeleteObject("docs", "report.pdf", "nonexistent"); err == nil {
+		t.Fatal("expected error deleting nonexistent fileID")
+	}
+}

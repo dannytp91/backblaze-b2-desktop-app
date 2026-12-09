@@ -3,7 +3,7 @@
 *   **SDK Version:** `github.com/Backblaze/blazer v0.11.0`
 *   **Wails CLI / SDK Version:** `github.com/wailsapp/wails/v3 v3.1.0`
 *   **Go Toolchain:** `go1.27.4` (`darwin/arm64`)
-*   **Last Updated:** 2026-12-08 (Phase 1 SDK Gate)
+*   **Last Updated:** 2026-12-08 (Phase 3 / Stage 1B)
 
 ## Open Question Verification
 
@@ -42,3 +42,11 @@
 *   **Gaps / Caveats:**
     *   No public pagination cursor export on `b2.ObjectIterator` (requires server-side iterator handle for paged RPC APIs).
     *   `b2.Writer` buffers `ChunkSize` (default 100 MB, minimum 5 MB) per `ConcurrentUploads` worker in memory unless `UseFileBuffer` is enabled.
+
+## Stage 1 Implementation Notes (Phases 2–3)
+
+*   **Upload Progress & Cancellation:** `internal/b2client.blazerBucket.NewWriter` wires both `b2.WithProgress` (bound via context callback) and `b2.WithCancelOnError` (with a 30-second bounded cancel context) alongside `ChunkSize = 50 MB` and `ConcurrentUploads = 1`. `TransferService` emits explicit `queued -> buffering -> uploading -> finalizing -> completed` phases so the UI never displays 100% before `Writer.Close()` returns.
+*   **Pagination Cache:** `internal/b2client.blazerBucket` caches `*b2.ObjectIterator` handles under a 5-minute TTL keyed by opaque UUID tokens, and `blazerClient` caches bucket handles per bucket name so "Load More" calls advance the existing iterator without rescanning.
+*   **Pending Manual Real-Bucket Smoke Tests:**
+    1. Verify `Client.Bucket(ctx, default_bucket)` with a real bucket-scoped B2 key lacking `listBuckets` (OQ3 runtime check).
+    2. Cancel a >100 MB upload mid-flight and confirm zero unfinished large-file parts remain in the Backblaze Web Console (OQ2 runtime check).

@@ -13,6 +13,7 @@ declare module "@wailsio/runtime" {
     namespace Events {
         interface CustomEvents {
             "db:status": b2svc$0.DbStatusDTO;
+            "transfer:updated": b2svc$0.TransferDTO;
         }
     }
 }

@@ -110,7 +110,6 @@
 import { onMounted, reactive, ref } from "vue";
 import { useRouter } from "vue-router";
 import { useMessage } from "naive-ui";
-import { AddAccountRequest } from "../../bindings/b2desktop/internal/b2svc/models";
 import { useAccountsStore } from "../stores/accounts";
 
 const router = useRouter();
@@ -145,7 +144,7 @@ async function onAdd() {
   formError.value = "";
   submitting.value = true;
   try {
-    await accountsStore.addAccount(new AddAccountRequest({ ...form }));
+    await accountsStore.addAccount({ ...form });
     form.label = "";
     form.keyId = "";
     form.appKey = "";

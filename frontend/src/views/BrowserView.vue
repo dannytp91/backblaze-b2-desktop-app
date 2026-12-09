@@ -17,9 +17,14 @@
         </n-breadcrumb>
       </n-space>
 
-      <n-button size="small" :loading="browserStore.loading" @click="reload">
-        Refresh
-      </n-button>
+      <n-space>
+        <n-button size="small" type="primary" @click="onUpload">
+          Upload File
+        </n-button>
+        <n-button size="small" :loading="browserStore.loading" @click="reload">
+          Refresh
+        </n-button>
+      </n-space>
     </n-space>
 
     <n-space align="center" justify="space-between">
@@ -76,14 +81,20 @@
 <script setup lang="ts">
 import { computed, h, onMounted, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { NButton, type DataTableColumns } from "naive-ui";
+import { NButton, NSpace, useDialog, useMessage, type DataTableColumns } from "naive-ui";
+import * as FileService from "../../bindings/b2desktop/internal/b2svc/fileservice";
+import * as TransferService from "../../bindings/b2desktop/internal/b2svc/transferservice";
 import type { ObjectItem } from "../../bindings/b2desktop/internal/b2client/models";
 import { useBrowserStore } from "../stores/browser";
+import { useTransfersStore } from "../stores/transfers";
 import { FORMAT_CATEGORIES } from "../utils/formatFilter";
 
 const route = useRoute();
 const router = useRouter();
+const message = useMessage();
+const dialog = useDialog();
 const browserStore = useBrowserStore();
+const transfersStore = useTransfersStore();
 
 const bucketName = computed(() => decodeURIComponent(String(route.params.bucket || "")));
 
@@ -148,7 +159,76 @@ const columns: DataTableColumns<ObjectItem> = [
         ? "—"
         : new Date(row.uploadTimestamp).toLocaleString(),
   },
+  {
+    title: "Actions",
+    key: "actions",
+    width: 180,
+    render(row) {
+      if (row.isFolder) return "—";
+      return h(NSpace, { size: "small" }, {
+        default: () => [
+          h(
+            NButton,
+            { size: "small", secondary: true, onClick: () => onDownload(row) },
+            { default: () => "Download" },
+          ),
+          h(
+            NButton,
+            { size: "small", type: "error", quaternary: true, onClick: () => confirmDelete(row) },
+            { default: () => "Delete" },
+          ),
+        ],
+      });
+    },
+  },
 ];
+
+function baseName(path: string): string {
+  const normalized = path.replace(/\\/g, "/");
+  const idx = normalized.lastIndexOf("/");
+  return idx >= 0 ? normalized.slice(idx + 1) : normalized;
+}
+
+async function onUpload() {
+  try {
+    const localPath = await TransferService.PickUploadFile();
+    if (!localPath) return;
+    const key = `${browserStore.prefix}${baseName(localPath)}`;
+    await transfersStore.enqueueUpload(bucketName.value, key, localPath);
+    message.success(`Queued upload for ${key}`);
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : String(err));
+  }
+}
+
+async function onDownload(row: ObjectItem) {
+  try {
+    const destPath = await TransferService.PickDownloadPath(baseName(row.name));
+    if (!destPath) return;
+    await transfersStore.enqueueDownload(bucketName.value, row.name, destPath);
+    message.success(`Queued download for ${baseName(row.name)}`);
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : String(err));
+  }
+}
+
+function confirmDelete(row: ObjectItem) {
+  dialog.warning({
+    title: "Delete Object",
+    content: `Delete "${row.name}" (version ${row.fileId})? Older versions in B2 remain untouched.`,
+    positiveText: "Delete",
+    negativeText: "Cancel",
+    onPositiveClick: async () => {
+      try {
+        await FileService.DeleteObject(bucketName.value, row.name, row.fileId);
+        message.success(`Deleted ${row.name}`);
+        await reload();
+      } catch (err) {
+        message.error(err instanceof Error ? err.message : String(err));
+      }
+    },
+  });
+}
 
 function navigatePrefix(nextPrefix: string) {
   browserStore.loadPrefix(bucketName.value, nextPrefix);
