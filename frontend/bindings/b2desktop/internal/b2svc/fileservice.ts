@@ -8,20 +8,22 @@
 
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
-import { Call as $Call, CancellablePromise as $CancellablePromise, Create as $Create } from "@wailsio/runtime";
+import { Call as $Call, CancellablePromise as $CancellablePromise } from "@wailsio/runtime";
 
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
 import * as b2client$0 from "../b2client/models.js";
 
 /**
+ * DeleteObject deletes the specific listed object version (fileID) in bucket.
+ */
+export function DeleteObject(bucket: string, key: string, fileID: string): $CancellablePromise<void> {
+    return $Call.ByID(1044206851, bucket, key, fileID);
+}
+
+/**
  * ListObjects lists one bounded page of synthetic folders and objects under prefix.
  */
 export function ListObjects(bucket: string, prefix: string, cursor: string, limit: number): $CancellablePromise<b2client$0.ListResult> {
-    return $Call.ByID(1765471821, bucket, prefix, cursor, limit).then(($result: any) => {
-        return $$createType0($result);
-    });
+    return $Call.ByID(1765471821, bucket, prefix, cursor, limit);
 }
-
-// Private type creation functions
-const $$createType0 = b2client$0.ListResult.createFrom;

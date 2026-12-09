@@ -45,3 +45,30 @@ func (s *FileService) ListObjects(bucket, prefix, cursor string, limit int) (b2c
 	}
 	return b.ListObjects(ctx, prefix, cursor, limit)
 }
+
+// DeleteObject deletes the specific listed object version (fileID) in bucket.
+func (s *FileService) DeleteObject(bucket, key, fileID string) error {
+	bucket = strings.TrimSpace(bucket)
+	key = strings.TrimSpace(key)
+	fileID = strings.TrimSpace(fileID)
+	if bucket == "" {
+		return errors.New("bucket name is required")
+	}
+	if key == "" {
+		return errors.New("object key is required")
+	}
+	if fileID == "" {
+		return errors.New("fileID is required for version-targeted delete")
+	}
+
+	ctx := context.Background()
+	_, client, err := s.auth.ActiveSession(ctx)
+	if err != nil {
+		return err
+	}
+	b, err := client.Bucket(ctx, bucket)
+	if err != nil {
+		return err
+	}
+	return b.DeleteObject(ctx, key, fileID)
+}

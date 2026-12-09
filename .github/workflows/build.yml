@@ -1,0 +1,53 @@
+name: Build & Test (macOS)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Install Wails v3 CLI
+        run: go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
+
+      - name: Install frontend dependencies
+        run: pnpm --dir frontend install --frozen-lockfile
+
+      - name: Frontend typecheck, test, and build
+        run: |
+          pnpm --dir frontend exec vue-tsc --noEmit
+          pnpm --dir frontend test
+          pnpm --dir frontend build
+
+      - name: Go vet and unit tests
+        run: |
+          go vet ./...
+          go test -race ./...
+
+      - name: Package macOS app
+        run: |
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          wails3 package

@@ -8,7 +8,7 @@
 
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
-import { Call as $Call, CancellablePromise as $CancellablePromise, Create as $Create } from "@wailsio/runtime";
+import { Call as $Call, CancellablePromise as $CancellablePromise } from "@wailsio/runtime";
 
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
@@ -18,9 +18,7 @@ import * as b2client$0 from "../b2client/models.js";
  * CreateBucket creates a new B2 bucket with type "allPublic" or "allPrivate".
  */
 export function CreateBucket(name: string, bucketType: string): $CancellablePromise<b2client$0.BucketInfo> {
-    return $Call.ByID(1062830237, name, bucketType).then(($result: any) => {
-        return $$createType0($result);
-    });
+    return $Call.ByID(1062830237, name, bucketType);
 }
 
 /**
@@ -34,10 +32,8 @@ export function DeleteBucket(name: string): $CancellablePromise<void> {
  * ListBuckets returns buckets for the active account, falling back to default_bucket
  * when a restricted key lacks listBuckets permission.
  */
-export function ListBuckets(): $CancellablePromise<b2client$0.BucketInfo[]> {
-    return $Call.ByID(2826231306).then(($result: any) => {
-        return $$createType1($result);
-    });
+export function ListBuckets(): $CancellablePromise<b2client$0.BucketInfo[] | null> {
+    return $Call.ByID(2826231306);
 }
 
 /**
@@ -46,7 +42,3 @@ export function ListBuckets(): $CancellablePromise<b2client$0.BucketInfo[]> {
 export function UpdateBucketType(name: string, bucketType: string): $CancellablePromise<void> {
     return $Call.ByID(2663644184, name, bucketType);
 }
-
-// Private type creation functions
-const $$createType0 = b2client$0.BucketInfo.createFrom;
-const $$createType1 = $Create.Array($$createType0);
