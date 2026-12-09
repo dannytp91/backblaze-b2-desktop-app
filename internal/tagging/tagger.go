@@ -1,14 +1,10 @@
 package tagging
 
 import (
-	"io"
-	"os"
 	"path"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
-	"unicode/utf8"
 )
 
 const (
@@ -138,25 +134,8 @@ var textExtractExts = map[string]bool{
 	".sql":  true,
 }
 
-// ExtractTextIfSmall reads up to maxBytes from localPath if it has a plain-text extension
-// and valid UTF-8 content, enabling zero-egress Tier 2 indexing on upload/download.
+// ExtractTextIfSmall reads searchable text/metadata (plain text, DOCX, PDF, JPEG EXIF)
+// from localPath, capped at maxBytes, enabling zero-egress Tier 2 indexing on upload/download.
 func ExtractTextIfSmall(localPath string, maxBytes int64) string {
-	if maxBytes <= 0 {
-		maxBytes = MaxExtractBytes
-	}
-	ext := strings.ToLower(filepath.Ext(localPath))
-	if !textExtractExts[ext] {
-		return ""
-	}
-	f, err := os.Open(localPath)
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-
-	buf, err := io.ReadAll(io.LimitReader(f, maxBytes))
-	if err != nil || len(buf) == 0 || !utf8.Valid(buf) {
-		return ""
-	}
-	return strings.TrimSpace(string(buf))
+	return ExtractContentFromFile(localPath, maxBytes)
 }

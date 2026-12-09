@@ -160,7 +160,7 @@ func TestSearchService_Tier1Tier2AndManualTags(t *testing.T) {
 	}
 
 	searchRepo := newMemSearchRepo()
-	searchSvc := NewSearchService(searchRepo, auth, tagging.NewRuleTagger())
+	searchSvc := NewSearchService(searchRepo, auth, tagging.NewRuleTagger(), nil)
 
 	// Tier 1 indexing via FileService.ListObjects.
 	fileSvc := NewFileService(auth)
@@ -204,5 +204,79 @@ func TestSearchService_Tier1Tier2AndManualTags(t *testing.T) {
 	afterRemove, _ := searchSvc.Search("", "", []string{"priority"}, 50)
 	if len(afterRemove) != 0 {
 		t.Fatalf("expected 0 results after RemoveTag, got %d", len(afterRemove))
+	}
+}
+
+func TestSearchService_Tier3DeepIndexPreflightAndRun(t *testing.T) {
+	acctRepo := newMemAccountRepo()
+	credStore := creds.NewMemoryStore()
+	factory := b2client.NewFakeFactory()
+	fc := b2client.NewFakeClient()
+	bkt := fc.AddBucket("archive", "allPrivate")
+	bkt.PutObject(b2client.FakeObject{
+		Name:        "2026/finance/q1.txt",
+		FileID:      "fid-txt",
+		ContentType: "text/plain",
+		Data:        []byte("backblaze deep index verification phrase"),
+	})
+	bkt.PutObject(b2client.FakeObject{
+		Name:        "2026/media/movie.mp4",
+		FileID:      "fid-mp4",
+		ContentType: "video/mp4",
+		Data:        []byte("binary-video-bytes"),
+	})
+	factory.Register("key-tier3", "sec", fc)
+
+	auth := NewAuthService(acctRepo, credStore, factory)
+	if _, err := auth.AddAccount(AddAccountRequest{Label: "T3", KeyID: "key-tier3", AppKey: "sec"}); err != nil {
+		t.Fatalf("AddAccount: %v", err)
+	}
+
+	var mu sync.Mutex
+	var events []DeepIndexStatusDTO
+	doneCh := make(chan DeepIndexStatusDTO, 1)
+
+	searchRepo := newMemSearchRepo()
+	searchSvc := NewSearchService(searchRepo, auth, tagging.NewRuleTagger(), func(dto DeepIndexStatusDTO) {
+		mu.Lock()
+		events = append(events, dto)
+		mu.Unlock()
+		if !dto.Active && dto.Status == "completed" {
+			select {
+			case doneCh <- dto:
+			default:
+			}
+		}
+	})
+	defer searchSvc.Shutdown()
+
+	pre, err := searchSvc.PreflightDeepIndex("archive", "2026/")
+	if err != nil {
+		t.Fatalf("PreflightDeepIndex: %v", err)
+	}
+	if pre.TotalObjects != 2 || pre.EligibleFiles != 1 || pre.SkippedFiles != 1 {
+		t.Fatalf("unexpected preflight counts: %+v", pre)
+	}
+	if pre.EstimatedClassBTransactions != 1 || pre.TotalDownloadBytes != int64(len("backblaze deep index verification phrase")) {
+		t.Fatalf("unexpected preflight cost/bytes: %+v", pre)
+	}
+
+	started, err := searchSvc.StartDeepIndex("archive", "2026/")
+	if err != nil {
+		t.Fatalf("StartDeepIndex: %v", err)
+	}
+	if !started.Active || started.TotalFiles != 1 {
+		t.Fatalf("unexpected start status: %+v", started)
+	}
+
+	final := <-doneCh
+	if final.IndexedFiles != 1 || final.ProcessedFiles != 1 {
+		t.Fatalf("unexpected final status: %+v", final)
+	}
+
+	// Verify extracted text is now searchable.
+	hits, err := searchSvc.Search("verification phrase", "archive", nil, 50)
+	if err != nil || len(hits) != 1 || hits[0].ObjectKey != "2026/finance/q1.txt" {
+		t.Fatalf("Search after Tier 3 = %+v, err=%v", hits, err)
 	}
 }

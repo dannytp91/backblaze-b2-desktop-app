@@ -2,8 +2,45 @@
   <n-space vertical :size="16">
     <n-space align="center" justify="space-between">
       <n-h2 style="margin: 0">Search &amp; Tags</n-h2>
-      <n-button size="small" :loading="loading" @click="runSearch">Refresh</n-button>
+      <n-space>
+        <n-button
+          size="small"
+          secondary
+          :disabled="!accountsStore.activeAccount || deepStatus.active"
+          @click="openDeepIndexModal"
+        >
+          Deep Index Bucket…
+        </n-button>
+        <n-button size="small" :loading="loading" @click="runSearch">Refresh</n-button>
+      </n-space>
     </n-space>
+
+    <n-card v-if="deepStatus.status !== 'idle'" size="small">
+      <n-space vertical :size="8">
+        <n-space align="center" justify="space-between">
+          <n-text strong>
+            Deep Index ({{ deepStatus.bucket }}{{ deepStatus.prefix ? '/' + deepStatus.prefix : '' }}) —
+            {{ deepStatus.status }}
+          </n-text>
+          <n-button v-if="deepStatus.active" size="tiny" type="error" @click="onCancelDeepIndex">
+            Cancel
+          </n-button>
+          <n-button v-else size="tiny" quaternary @click="deepStatus.status = 'idle'">
+            Dismiss
+          </n-button>
+        </n-space>
+        <n-progress
+          type="line"
+          :percentage="deepIndexPercent"
+          :status="deepStatus.status === 'failed' ? 'error' : deepStatus.status === 'completed' ? 'success' : 'default'"
+        />
+        <n-text depth="3" style="font-size: 12px">
+          {{ deepStatus.processedFiles }} / {{ deepStatus.totalFiles }} files processed
+          ({{ deepStatus.indexedFiles }} indexed, {{ formatBytes(deepStatus.downloadedBytes) }} downloaded)
+          <span v-if="deepStatus.currentFile"> · {{ deepStatus.currentFile }}</span>
+        </n-text>
+      </n-space>
+    </n-card>
 
     <n-alert v-if="!accountsStore.activeAccount" type="warning">
       Select an account in
@@ -73,16 +110,80 @@
         </n-space>
       </n-space>
     </n-modal>
+
+    <n-modal
+      v-model:show="deepModal.open"
+      preset="card"
+      title="Tier 3 Opt-In Deep Content Indexing"
+      style="width: 520px"
+    >
+      <n-space vertical :size="12">
+        <n-text depth="3">
+          Downloads eligible files (text, Markdown, code, DOCX, PDF, JPEG EXIF up to 10 MB) to extract
+          searchable text into PostgreSQL. Always review the pre-flight B2 egress estimate before starting.
+        </n-text>
+        <n-input
+          v-model:value="deepModal.bucket"
+          placeholder="Bucket name (required)"
+          :disabled="deepModal.estimating || deepModal.starting"
+        />
+        <n-input
+          v-model:value="deepModal.prefix"
+          placeholder="Optional folder prefix (e.g. 2026/invoices/)"
+          :disabled="deepModal.estimating || deepModal.starting"
+        />
+        <n-alert v-if="deepModal.error" type="error">{{ deepModal.error }}</n-alert>
+
+        <n-alert v-if="deepModal.preflight" type="warning" title="Pre-flight B2 Cost Estimate">
+          <n-space vertical :size="4">
+            <div>
+              Eligible files: <strong>{{ deepModal.preflight.eligibleFiles }}</strong>
+              (skipped {{ deepModal.preflight.skippedFiles }} unsupported/oversized of
+              {{ deepModal.preflight.totalObjects }} scanned)
+            </div>
+            <div>
+              Estimated download: <strong>{{ formatBytes(deepModal.preflight.totalDownloadBytes) }}</strong>
+              ({{ deepModal.preflight.estimatedClassBTransactions }} Class B transactions,
+              ~${{ deepModal.preflight.estimatedEgressCostUsd.toFixed(4) }} USD egress beyond free tier)
+            </div>
+            <div v-if="deepModal.preflight.truncated">
+              Scan capped at 2,000 objects — narrow the prefix to index a specific folder.
+            </div>
+          </n-space>
+        </n-alert>
+
+        <n-space justify="end">
+          <n-button @click="deepModal.open = false">Cancel</n-button>
+          <n-button :loading="deepModal.estimating" @click="onEstimateDeepIndex">
+            Estimate Cost
+          </n-button>
+          <n-button
+            type="primary"
+            :disabled="!deepModal.preflight || deepModal.preflight.eligibleFiles === 0"
+            :loading="deepModal.starting"
+            @click="onStartDeepIndex"
+          >
+            Start Deep Index
+          </n-button>
+        </n-space>
+      </n-space>
+    </n-modal>
   </n-space>
 </template>
 
 <script setup lang="ts">
-import { h, onMounted, reactive, ref } from "vue";
+import { computed, h, onMounted, onUnmounted, reactive, ref } from "vue";
 import { useRouter } from "vue-router";
 import { NButton, NSpace, NTag, useMessage, type DataTableColumns } from "naive-ui";
+import { Events } from "@wailsio/runtime";
 import * as SearchService from "../../bindings/b2desktop/internal/b2svc/searchservice";
 import * as TransferService from "../../bindings/b2desktop/internal/b2svc/transferservice";
-import type { IndexedFileDTO, TagCountDTO } from "../../bindings/b2desktop/internal/b2svc/models";
+import type {
+  DeepIndexPreflightDTO,
+  DeepIndexStatusDTO,
+  IndexedFileDTO,
+  TagCountDTO,
+} from "../../bindings/b2desktop/internal/b2svc/models";
 import { useAccountsStore } from "../stores/accounts";
 import { useTransfersStore } from "../stores/transfers";
 
@@ -105,6 +206,43 @@ const tagModal = reactive({
   objectKey: "",
   tag: "",
   saving: false,
+});
+
+const deepModal = reactive<{
+  open: boolean;
+  bucket: string;
+  prefix: string;
+  estimating: boolean;
+  starting: boolean;
+  error: string;
+  preflight: DeepIndexPreflightDTO | null;
+}>({
+  open: false,
+  bucket: "",
+  prefix: "",
+  estimating: false,
+  starting: false,
+  error: "",
+  preflight: null,
+});
+
+const deepStatus = reactive<DeepIndexStatusDTO>({
+  active: false,
+  bucket: "",
+  prefix: "",
+  status: "idle",
+  processedFiles: 0,
+  totalFiles: 0,
+  indexedFiles: 0,
+  downloadedBytes: 0,
+  totalBytes: 0,
+  currentFile: "",
+  error: "",
+});
+
+const deepIndexPercent = computed(() => {
+  if (!deepStatus.totalFiles) return deepStatus.status === "completed" ? 100 : 0;
+  return Math.min(100, Math.round((deepStatus.processedFiles / deepStatus.totalFiles) * 100));
 });
 
 function formatBytes(bytes: number): string {
@@ -278,5 +416,84 @@ async function onDownload(row: IndexedFileDTO) {
   }
 }
 
-onMounted(runSearch);
+function openDeepIndexModal() {
+  deepModal.bucket = bucketFilter.value.trim();
+  deepModal.prefix = "";
+  deepModal.error = "";
+  deepModal.preflight = null;
+  deepModal.open = true;
+}
+
+async function onEstimateDeepIndex() {
+  if (!deepModal.bucket.trim()) {
+    deepModal.error = "Enter a bucket name first.";
+    return;
+  }
+  deepModal.estimating = true;
+  deepModal.error = "";
+  deepModal.preflight = null;
+  try {
+    deepModal.preflight = await SearchService.PreflightDeepIndex(
+      deepModal.bucket.trim(),
+      deepModal.prefix.trim(),
+    );
+  } catch (err) {
+    deepModal.error = err instanceof Error ? err.message : String(err);
+  } finally {
+    deepModal.estimating = false;
+  }
+}
+
+async function onStartDeepIndex() {
+  deepModal.starting = true;
+  deepModal.error = "";
+  try {
+    const status = await SearchService.StartDeepIndex(
+      deepModal.bucket.trim(),
+      deepModal.prefix.trim(),
+    );
+    Object.assign(deepStatus, status);
+    deepModal.open = false;
+  } catch (err) {
+    deepModal.error = err instanceof Error ? err.message : String(err);
+  } finally {
+    deepModal.starting = false;
+  }
+}
+
+async function onCancelDeepIndex() {
+  try {
+    await SearchService.CancelDeepIndex();
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : String(err));
+  }
+}
+
+let unsubDeepIndex: (() => void) | null = null;
+
+onMounted(async () => {
+  unsubDeepIndex = Events.On("search:deepindex", (ev: { data?: DeepIndexStatusDTO }) => {
+    if (!ev?.data) return;
+    const wasActive = deepStatus.active;
+    Object.assign(deepStatus, ev.data);
+    if (wasActive && !ev.data.active && ev.data.status === "completed") {
+      message.success(`Deep index complete (${ev.data.indexedFiles} files indexed).`);
+      runSearch();
+    }
+  });
+  try {
+    const current = await SearchService.GetDeepIndexStatus();
+    if (current) Object.assign(deepStatus, current);
+  } catch {
+    // Non-blocking
+  }
+  await runSearch();
+});
+
+onUnmounted(() => {
+  if (unsubDeepIndex) {
+    unsubDeepIndex();
+    unsubDeepIndex = null;
+  }
+});
 </script>
