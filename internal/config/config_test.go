@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -97,8 +98,10 @@ func TestSaveTo_Permissions0600(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Stat returned error: %v", err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("file perm = %o, want 0600", perm)
+	if runtime.GOOS != "windows" {
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("file perm = %o, want 0600", perm)
+		}
 	}
 
 	t.Setenv(EnvDatabaseURL, "")
