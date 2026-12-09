@@ -24,7 +24,10 @@ import (
 // ErrRemoteConflict is returned by ReuploadEdited when the remote B2 FileID changed since download.
 var ErrRemoteConflict = errors.New("remote file changed since download (fileID mismatch); confirm overwrite to proceed")
 
-const defaultEditPollInterval = 1 * time.Second
+const (
+	defaultEditPollInterval = 1 * time.Second
+	editTempDirPrefix       = "b2desktop-edit-"
+)
 
 // FileOpener launches a local file in the OS default external application.
 type FileOpener interface {
@@ -82,6 +85,7 @@ type EditService struct {
 	emit         EditEventEmitter
 	indexer      FileIndexer
 	pollInterval time.Duration
+	tempRoot     string
 
 	wg       sync.WaitGroup
 	mu       sync.Mutex
@@ -97,7 +101,33 @@ func NewEditService(session SessionProvider, opener FileOpener, emit EditEventEm
 		opener:       opener,
 		emit:         emit,
 		pollInterval: defaultEditPollInterval,
+		tempRoot:     os.TempDir(),
 		sessions:     make(map[string]*editSession),
+	}
+}
+
+// CleanupOrphanedTempDirs removes leftover b2desktop-edit-* directories from prior crashes or force-quits.
+func (s *EditService) CleanupOrphanedTempDirs() {
+	entries, err := os.ReadDir(s.tempRoot)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	activeDirs := make(map[string]bool, len(s.sessions))
+	for _, sess := range s.sessions {
+		activeDirs[sess.tempDir] = true
+	}
+	s.mu.Unlock()
+
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), editTempDirPrefix) {
+			continue
+		}
+		fullPath := filepath.Join(s.tempRoot, entry.Name())
+		if activeDirs[fullPath] {
+			continue
+		}
+		_ = os.RemoveAll(fullPath)
 	}
 }
 
@@ -136,7 +166,7 @@ func (s *EditService) OpenForEdit(bucket, key, fileID string) (EditSessionDTO, e
 	defer reader.Close()
 
 	id := uuid.NewString()
-	tempDir, err := os.MkdirTemp("", "b2desktop-edit-"+id+"-")
+	tempDir, err := os.MkdirTemp(s.tempRoot, editTempDirPrefix+id+"-")
 	if err != nil {
 		return EditSessionDTO{}, fmt.Errorf("create temp edit dir: %w", err)
 	}

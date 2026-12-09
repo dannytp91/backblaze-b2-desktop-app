@@ -88,6 +88,7 @@ func main() {
 		}
 	})
 	defer editService.Shutdown()
+	editService.CleanupOrphanedTempDirs()
 	editService.SetIndexer(searchService)
 	transferService := b2svc.NewTransferService(
 		store.Transfers(),

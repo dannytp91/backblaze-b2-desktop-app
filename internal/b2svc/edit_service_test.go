@@ -108,3 +108,26 @@ func TestEditService_WatchDetectConflictAndReupload(t *testing.T) {
 		t.Fatalf("expected temp file removed on CloseEditSession, stat err=%v", err)
 	}
 }
+
+func TestEditService_CleanupOrphanedTempDirs(t *testing.T) {
+	root := t.TempDir()
+	orphanDir, err := os.MkdirTemp(root, editTempDirPrefix+"orphan-")
+	if err != nil {
+		t.Fatalf("create orphan dir: %v", err)
+	}
+	unrelatedDir, err := os.MkdirTemp(root, "other-app-")
+	if err != nil {
+		t.Fatalf("create unrelated dir: %v", err)
+	}
+
+	svc := NewEditService(nil, &stubOpener{}, nil)
+	svc.tempRoot = root
+	svc.CleanupOrphanedTempDirs()
+
+	if _, err := os.Stat(orphanDir); !os.IsNotExist(err) {
+		t.Fatalf("expected orphaned edit dir removed, stat err=%v", err)
+	}
+	if _, err := os.Stat(unrelatedDir); err != nil {
+		t.Fatalf("unrelated temp dir should remain untouched, err=%v", err)
+	}
+}
