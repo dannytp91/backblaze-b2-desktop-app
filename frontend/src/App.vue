@@ -67,6 +67,7 @@ const transfersStore = useTransfersStore();
 const menuOptions: MenuOption[] = [
   { label: "Accounts", key: "/accounts" },
   { label: "Buckets", key: "/buckets" },
+  { label: "Search & Tags", key: "/search" },
   { label: "Transfers", key: "/transfers" },
   { label: "Database Setup", key: "/db-setup" },
 ];

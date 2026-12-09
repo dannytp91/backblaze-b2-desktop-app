@@ -48,6 +48,34 @@ export interface DbStatusDTO {
 }
 
 /**
+ * FileIndexer hooks Tier 1 (browse) and Tier 2 (upload/download) events into files_index.
+ */
+export type FileIndexer = any;
+
+/**
+ * IndexedFileDTO is returned by SearchService.Search to the frontend.
+ */
+export interface IndexedFileDTO {
+    "id": string;
+    "bucketName": string;
+    "objectKey": string;
+    "fileId": string;
+    "contentType": string;
+    "sizeBytes": number;
+    "uploadTimestamp": number;
+    "tags": string[] | null;
+    "indexedAt": number;
+}
+
+/**
+ * TagCountDTO summarizes an available tag and how many indexed files match it.
+ */
+export interface TagCountDTO {
+    "tag": string;
+    "count": number;
+}
+
+/**
  * TransferDTO matches the transfer:updated Wails event payload and ListTransfers response.
  */
 export interface TransferDTO {

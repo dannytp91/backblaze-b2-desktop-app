@@ -5,12 +5,14 @@ import * as AuthService from "./authservice.js";
 import * as BucketService from "./bucketservice.js";
 import * as DbService from "./dbservice.js";
 import * as FileService from "./fileservice.js";
+import * as SearchService from "./searchservice.js";
 import * as TransferService from "./transferservice.js";
 export {
     AuthService,
     BucketService,
     DbService,
     FileService,
+    SearchService,
     TransferService
 };
 
@@ -20,5 +22,8 @@ export type {
     ActiveTransferChecker,
     AddAccountRequest,
     DbStatusDTO,
+    FileIndexer,
+    IndexedFileDTO,
+    TagCountDTO,
     TransferDTO
 } from "./models.js";

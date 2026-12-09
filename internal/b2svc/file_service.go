@@ -15,11 +15,17 @@ const (
 
 // FileService exposes paginated prefix browsing (and Phase 3 object deletion) to the frontend.
 type FileService struct {
-	auth *AuthService
+	auth    *AuthService
+	indexer FileIndexer
 }
 
 func NewFileService(auth *AuthService) *FileService {
 	return &FileService{auth: auth}
+}
+
+// SetIndexer attaches an optional Tier 1 indexer for browse/delete events.
+func (s *FileService) SetIndexer(indexer FileIndexer) {
+	s.indexer = indexer
 }
 
 // ListObjects lists one bounded page of synthetic folders and objects under prefix.
@@ -35,7 +41,7 @@ func (s *FileService) ListObjects(bucket, prefix, cursor string, limit int) (b2c
 	}
 
 	ctx := context.Background()
-	_, client, err := s.auth.ActiveSession(ctx)
+	acct, client, err := s.auth.ActiveSession(ctx)
 	if err != nil {
 		return b2client.ListResult{}, err
 	}
@@ -43,7 +49,11 @@ func (s *FileService) ListObjects(bucket, prefix, cursor string, limit int) (b2c
 	if err != nil {
 		return b2client.ListResult{}, err
 	}
-	return b.ListObjects(ctx, prefix, cursor, limit)
+	res, err := b.ListObjects(ctx, prefix, cursor, limit)
+	if err == nil && s.indexer != nil && len(res.Items) > 0 {
+		s.indexer.IndexListedItems(ctx, acct.ID, bucket, res.Items)
+	}
+	return res, err
 }
 
 // DeleteObject deletes the specific listed object version (fileID) in bucket.
@@ -62,7 +72,7 @@ func (s *FileService) DeleteObject(bucket, key, fileID string) error {
 	}
 
 	ctx := context.Background()
-	_, client, err := s.auth.ActiveSession(ctx)
+	acct, client, err := s.auth.ActiveSession(ctx)
 	if err != nil {
 		return err
 	}
@@ -70,5 +80,11 @@ func (s *FileService) DeleteObject(bucket, key, fileID string) error {
 	if err != nil {
 		return err
 	}
-	return b.DeleteObject(ctx, key, fileID)
+	if err := b.DeleteObject(ctx, key, fileID); err != nil {
+		return err
+	}
+	if s.indexer != nil {
+		s.indexer.RemoveIndexedFile(ctx, acct.ID, bucket, key)
+	}
+	return nil
 }

@@ -79,6 +79,7 @@ type TransferService struct {
 	session SessionProvider
 	dialogs DialogPicker
 	emit    TransferEventEmitter
+	indexer FileIndexer
 
 	sem          chan struct{}
 	throttle     time.Duration
@@ -115,6 +116,11 @@ func NewTransferService(
 		chunkSize: UploadChunkSize,
 		active:    make(map[uuid.UUID]*activeTransfer),
 	}
+}
+
+// SetIndexer attaches an optional Tier 2 indexer invoked on completed uploads/downloads.
+func (s *TransferService) SetIndexer(indexer FileIndexer) {
+	s.indexer = indexer
 }
 
 // ReconcileStale marks any leftover pending/active transfers as failed on startup or late DB connect.
@@ -517,6 +523,12 @@ func (s *TransferService) finish(id uuid.UUID, dto TransferDTO, status, phase st
 	// Persist terminal state; log and continue emitting event if DB went offline mid-session.
 	if err := s.repo.MarkTerminal(context.Background(), id, status, bytesTransferred, errMsg); err != nil {
 		slog.Warn("failed to persist terminal transfer state", "transfer_id", id, "status", status, "err", err)
+	}
+
+	if status == "completed" && s.indexer != nil {
+		if acctID, err := uuid.Parse(dto.AccountID); err == nil {
+			s.indexer.IndexTransferFile(context.Background(), acctID, dto.Bucket, dto.Key, dto.LocalPath, bytesTransferred)
+		}
 	}
 
 	s.mu.Lock()
