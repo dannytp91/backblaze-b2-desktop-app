@@ -48,6 +48,22 @@ jobs:
           go vet ./internal/...
           go test -race ./internal/...
 
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Go vet and unit tests (Windows)
+        run: |
+          go vet ./internal/...
+          go test -race ./internal/...
+
   package-macos:
     runs-on: macos-15-intel
     steps:
