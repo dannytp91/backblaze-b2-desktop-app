@@ -12,6 +12,7 @@ import (
 	"b2desktop/internal/config"
 	"b2desktop/internal/creds"
 	"b2desktop/internal/db"
+	"b2desktop/internal/tagging"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 )
@@ -79,6 +80,7 @@ func main() {
 	authService := b2svc.NewAuthService(store.Accounts(), creds.NewKeyringStore(), b2client.NewBlazerFactory())
 	bucketService := b2svc.NewBucketService(authService)
 	fileService := b2svc.NewFileService(authService)
+	searchService := b2svc.NewSearchService(store.Search(), authService, tagging.NewRuleTagger())
 	transferService := b2svc.NewTransferService(
 		store.Transfers(),
 		authService,
@@ -92,6 +94,8 @@ func main() {
 	)
 	defer transferService.Shutdown()
 
+	fileService.SetIndexer(searchService)
+	transferService.SetIndexer(searchService)
 	authService.SetTransferChecker(transferService)
 	store.OnConnected(transferService.ReconcileStale)
 
@@ -111,6 +115,7 @@ func main() {
 			application.NewService(bucketService),
 			application.NewService(fileService),
 			application.NewService(transferService),
+			application.NewService(searchService),
 		},
 		Assets: application.AssetOptions{
 			Handler: application.AssetFileServerFS(assets),

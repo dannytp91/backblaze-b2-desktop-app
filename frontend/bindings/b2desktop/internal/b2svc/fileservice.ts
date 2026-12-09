@@ -14,6 +14,10 @@ import { Call as $Call, CancellablePromise as $CancellablePromise } from "@wails
 // @ts-ignore: Unused imports
 import * as b2client$0 from "../b2client/models.js";
 
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore: Unused imports
+import * as $models from "./models.js";
+
 /**
  * DeleteObject deletes the specific listed object version (fileID) in bucket.
  */
@@ -26,4 +30,11 @@ export function DeleteObject(bucket: string, key: string, fileID: string): $Canc
  */
 export function ListObjects(bucket: string, prefix: string, cursor: string, limit: number): $CancellablePromise<b2client$0.ListResult> {
     return $Call.ByID(1765471821, bucket, prefix, cursor, limit);
+}
+
+/**
+ * SetIndexer attaches an optional Tier 1 indexer for browse/delete events.
+ */
+export function SetIndexer(indexer: $models.FileIndexer): $CancellablePromise<void> {
+    return $Call.ByID(788280960, indexer);
 }
