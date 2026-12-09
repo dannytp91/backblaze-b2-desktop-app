@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Name=B2 Desktop
+Comment=Backblaze B2 Cloud Storage Client
+# The Exec line includes %u to pass the URL to the application
+Exec=/usr/local/bin/b2desktop %u
+Terminal=false
+Type=Application
+Icon=b2desktop
+Categories=Utility;
+StartupWMClass=b2desktop
+
+ 

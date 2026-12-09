@@ -16,6 +16,13 @@ import { Call as $Call, CancellablePromise as $CancellablePromise } from "@wails
 import * as $models from "./models.js";
 
 /**
+ * CleanupOrphanedTempDirs removes leftover b2desktop-edit-* directories whose owner process is no longer alive.
+ */
+export function CleanupOrphanedTempDirs(): $CancellablePromise<void> {
+    return $Call.ByID(771451286);
+}
+
+/**
  * CloseEditSession stops watching the temp file and deletes the temporary directory.
  */
 export function CloseEditSession(sessionID: string): $CancellablePromise<void> {

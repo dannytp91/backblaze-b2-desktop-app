@@ -37,5 +37,9 @@ go.work.sum
 .task
 .wails
 bin
+*.syso
+build/linux/*.desktop
+build/linux/appimage/build
+build/linux/appimage/b2desktop*
 frontend/dist
 frontend/node_modules

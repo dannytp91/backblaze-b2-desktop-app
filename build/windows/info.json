@@ -1,0 +1,17 @@
+{
+	"fixed": {
+		"file_version": "0.2.0",
+		"product_version": "0.2.0"
+	},
+	"info": {
+		"0409": {
+			"FileVersion": "0.2.0",
+			"ProductVersion": "0.2.0",
+			"CompanyName": "B2 Desktop",
+			"FileDescription": "Backblaze B2 Cloud Storage Client",
+			"LegalCopyright": "(c) 2026, B2 Desktop Contributors",
+			"ProductName": "B2 Desktop",
+			"Comments": "Open-source Backblaze B2 desktop client"
+		}
+	}
+}
