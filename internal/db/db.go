@@ -184,6 +184,11 @@ func (s *Store) Transfers() *TransferRepo {
 	return &TransferRepo{store: s}
 }
 
+// Search returns a SearchRepo backed by this Store.
+func (s *Store) Search() *SearchRepo {
+	return &SearchRepo{store: s}
+}
+
 func (s *Store) getPool() (*pgxpool.Pool, error) {
 	s.mu.RLock()
 	pool := s.pool

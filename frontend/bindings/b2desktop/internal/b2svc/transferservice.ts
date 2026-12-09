@@ -77,6 +77,13 @@ export function ReconcileStale(): $CancellablePromise<void> {
 }
 
 /**
+ * SetIndexer attaches an optional Tier 2 indexer invoked on completed uploads/downloads.
+ */
+export function SetIndexer(indexer: $models.FileIndexer): $CancellablePromise<void> {
+    return $Call.ByID(3664143541, indexer);
+}
+
+/**
  * Shutdown cancels all active transfers and waits for worker goroutines to exit.
  */
 export function Shutdown(): $CancellablePromise<void> {
