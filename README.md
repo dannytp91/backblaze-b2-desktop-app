@@ -5,7 +5,7 @@ Open-source macOS desktop client for Backblaze B2 cloud storage built with Wails
 ## Prerequisites
 
 - **Go** `1.26+` (matches `go.mod`)
-- **Node.js** `22+` and **pnpm** `10+`
+- **Node.js** `22+` and **pnpm** `12+`
 - **Docker** (for local PostgreSQL 19 via `docker-compose.yml`) or a PostgreSQL 16+ DSN
 - **Wails v3 CLI** (`v3.1.0`):
   ```bash
