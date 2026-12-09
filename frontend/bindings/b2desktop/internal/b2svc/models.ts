@@ -48,6 +48,27 @@ export interface DbStatusDTO {
 }
 
 /**
+ * EditSessionDTO describes an active local external-editor session for a B2 object.
+ */
+export interface EditSessionDTO {
+    "id": string;
+    "accountId": string;
+    "bucket": string;
+    "objectKey": string;
+    "originalFileId": string;
+    "originalSha1": string;
+    "currentSha1": string;
+    "localPath": string;
+    "dirty": boolean;
+
+    /**
+     * "editing" | "modified" | "uploading" | "synced" | "closed"
+     */
+    "status": string;
+    "error": string;
+}
+
+/**
  * FileIndexer hooks Tier 1 (browse) and Tier 2 (upload/download) events into files_index.
  */
 export type FileIndexer = any;

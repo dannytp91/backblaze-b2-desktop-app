@@ -87,6 +87,7 @@ import * as TransferService from "../../bindings/b2desktop/internal/b2svc/transf
 import type { ObjectItem } from "../../bindings/b2desktop/internal/b2client/models";
 import { useBrowserStore } from "../stores/browser";
 import { useTransfersStore } from "../stores/transfers";
+import { useEditsStore } from "../stores/edits";
 import { FORMAT_CATEGORIES } from "../utils/formatFilter";
 
 const route = useRoute();
@@ -95,6 +96,7 @@ const message = useMessage();
 const dialog = useDialog();
 const browserStore = useBrowserStore();
 const transfersStore = useTransfersStore();
+const editsStore = useEditsStore();
 
 const bucketName = computed(() => decodeURIComponent(String(route.params.bucket || "")));
 
@@ -162,11 +164,16 @@ const columns: DataTableColumns<ObjectItem> = [
   {
     title: "Actions",
     key: "actions",
-    width: 180,
+    width: 240,
     render(row) {
       if (row.isFolder) return "—";
       return h(NSpace, { size: "small" }, {
         default: () => [
+          h(
+            NButton,
+            { size: "small", secondary: true, onClick: () => onEdit(row) },
+            { default: () => "Edit" },
+          ),
           h(
             NButton,
             { size: "small", secondary: true, onClick: () => onDownload(row) },
@@ -196,6 +203,15 @@ async function onUpload() {
     const key = `${browserStore.prefix}${baseName(localPath)}`;
     await transfersStore.enqueueUpload(bucketName.value, key, localPath);
     message.success(`Queued upload for ${key}`);
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : String(err));
+  }
+}
+
+async function onEdit(row: ObjectItem) {
+  try {
+    await editsStore.openForEdit(bucketName.value, row.name, row.fileId);
+    message.info(`Opened ${baseName(row.name)} in external editor. Save to trigger re-upload prompt.`);
   } catch (err) {
     message.error(err instanceof Error ? err.message : String(err));
   }
