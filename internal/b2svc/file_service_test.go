@@ -1,6 +1,8 @@
 package b2svc
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -243,5 +245,40 @@ func TestFileService_RenameObject(t *testing.T) {
 	}
 	if len(rem) != 0 {
 		t.Fatalf("expected all old versions deleted, got %+v", rem)
+	}
+}
+
+type flakyDeleteBucket struct {
+	b2client.Bucket
+	errs     []error
+	attempts int
+}
+
+func (f *flakyDeleteBucket) DeleteObject(_ context.Context, _, _ string) error {
+	idx := f.attempts
+	f.attempts++
+	if idx < len(f.errs) {
+		return f.errs[idx]
+	}
+	return nil
+}
+
+func TestDeleteWithRetry(t *testing.T) {
+	// Recovers after two transient errors on the third attempt.
+	flaky := &flakyDeleteBucket{errs: []error{errors.New("timeout"), errors.New("503")}}
+	if err := deleteWithRetry(context.Background(), flaky, "a.txt", "v1"); err != nil {
+		t.Fatalf("expected retry recovery, got %v", err)
+	}
+	if flaky.attempts != 3 {
+		t.Fatalf("attempts=%d, want 3", flaky.attempts)
+	}
+
+	// Bails immediately on permission denied without retrying.
+	denied := &flakyDeleteBucket{errs: []error{b2client.ErrPermissionDenied}}
+	if err := deleteWithRetry(context.Background(), denied, "a.txt", "v1"); !errors.Is(err, b2client.ErrPermissionDenied) {
+		t.Fatalf("expected ErrPermissionDenied, got %v", err)
+	}
+	if denied.attempts != 1 {
+		t.Fatalf("permission denied attempts=%d, want 1", denied.attempts)
 	}
 }
