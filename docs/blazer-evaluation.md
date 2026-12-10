@@ -86,3 +86,8 @@
     *   `Object.AuthURL(ctx, valid, b2cd)` generates signed download URLs for private or public buckets (enforcing B2's `1s..7d` validity window and optional `b2ContentDisposition=attachment`); `Object.URL()` returns non-expiring URLs for `allPublic` buckets.
     *   `Bucket.List(ctx, b2.ListUnfinished(), ...)` lists orphaned or in-progress large-file uploads and `Object.Cancel(ctx)` invokes `b2_cancel_large_file` directly on the listed object handle to stop storage billing. `b2client` caches listed `*b2.Object` handles by `fileID` so canceling from the drawer avoids a second list call.
     *   **Live B2 verification (2026-12-09):** `TestLiveB2_Stage3C_DownloadURLAndUnfinished` (`PASS`, `0.88s`) verified `b2.ListUnfinished` (`86 ms`, `count=0`) and `b2.Object.AuthURL` (`170 ms`, `valid_seconds=300`, `attachment=true`, key with spaces) returning `HTTP 200` on a live `allPrivate` bucket.
+
+## Stage 4 Implementation Notes (4A)
+
+*   **Streaming In-App Media Preview (Stage 4A):** `NewPreviewMiddleware` hooks into Wails v3 `AssetOptions.Middleware` at `GET /_preview?bucket=...&key=...&fileId=...`, streaming `b2.Bucket.DownloadFileByID`, `b2.Object.NewReader`, and `b2.Object.NewRangeReader` (HTTP `206 Partial Content` / `416` with `Accept-Ranges: bytes` for media seeking) directly over HTTP with `io.Copy`, `X-Content-Type-Options: nosniff`, `Cache-Control: private, no-store`, CSP `sandbox`, and `text/plain` downgrade for HTML.
+*   **Live B2 verification (2026-12-09):** `TestLiveB2_Stage4A_PreviewRange` (`PASS`, `2.33s`) verified `NewPreviewMiddleware` with `Range: bytes=0-63` returning `HTTP 206` (`Content-Range: bytes 0-63/12613938`, `Content-Type: image/jpeg`) against a live `allPrivate` bucket.

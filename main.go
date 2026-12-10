@@ -138,7 +138,8 @@ func main() {
 			application.NewService(diagnosticsService),
 		},
 		Assets: application.AssetOptions{
-			Handler: application.AssetFileServerFS(assets),
+			Handler:    application.AssetFileServerFS(assets),
+			Middleware: b2svc.NewPreviewMiddleware(authService),
 		},
 		Mac: application.MacOptions{
 			ApplicationShouldTerminateAfterLastWindowClosed: true,

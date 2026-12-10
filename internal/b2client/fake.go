@@ -413,6 +413,42 @@ func (b *FakeBucket) NewReader(ctx context.Context, key string) (Reader, error) 
 	return &fakeReader{ctx: ctx, r: bytes.NewReader(data)}, nil
 }
 
+func (b *FakeBucket) GetObjectSize(ctx context.Context, key string) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	b.mu.RLock()
+	versions := b.objects[key]
+	b.mu.RUnlock()
+	if len(versions) == 0 {
+		return 0, fmt.Errorf("object %q not found", key)
+	}
+	return int64(len(versions[len(versions)-1].Data)), nil
+}
+
+func (b *FakeBucket) NewRangeReader(ctx context.Context, key string, offset, length int64) (Reader, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	b.mu.RLock()
+	versions := b.objects[key]
+	b.mu.RUnlock()
+	if len(versions) == 0 {
+		return nil, fmt.Errorf("object %q not found", key)
+	}
+	full := versions[len(versions)-1].Data
+	total := int64(len(full))
+	if offset < 0 || offset >= total {
+		return &fakeReader{ctx: ctx, r: bytes.NewReader(nil)}, nil
+	}
+	end := total
+	if length >= 0 && offset+length < end {
+		end = offset + length
+	}
+	slice := append([]byte(nil), full[offset:end]...)
+	return &fakeReader{ctx: ctx, r: bytes.NewReader(slice)}, nil
+}
+
 func (b *FakeBucket) NewReaderByID(ctx context.Context, fileID string) (Reader, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err

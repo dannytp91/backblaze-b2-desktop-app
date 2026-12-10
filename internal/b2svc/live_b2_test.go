@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"sync/atomic"
 	"testing"
@@ -285,4 +286,56 @@ func TestLiveB2_Stage3C_DownloadURLAndUnfinished(t *testing.T) {
 		t.Fatalf("HEAD signed URL status=%d, want 200", resp.StatusCode)
 	}
 	t.Logf("Stage 3C live signed URL verified (HTTP 200) for %q", targetKey)
+}
+
+// TestLiveB2_Stage4A_PreviewRange verifies NewPreviewMiddleware HTTP Range (206 Partial Content)
+// streaming via blazer's Object.NewRangeReader against a real Backblaze B2 bucket.
+func TestLiveB2_Stage4A_PreviewRange(t *testing.T) {
+	keyID, appKey, bucket, prefix := liveB2Env(t, false)
+
+	auth := NewAuthService(newMemAccountRepo(), creds.NewMemoryStore(), b2client.NewBlazerFactory())
+	if _, err := auth.AddAccount(AddAccountRequest{
+		Label:         "LiveStage4A",
+		KeyID:         keyID,
+		AppKey:        appKey,
+		IsRestricted:  true,
+		DefaultBucket: bucket,
+	}); err != nil {
+		t.Fatalf("AddAccount: %v", err)
+	}
+	fileSvc := NewFileService(auth)
+	listed, err := fileSvc.ListObjects(bucket, prefix, "", 10)
+	if err != nil {
+		t.Fatalf("ListObjects: %v", err)
+	}
+	var target *b2client.ObjectItem
+	for i := range listed.Items {
+		if !listed.Items[i].IsFolder && listed.Items[i].Size >= 64 {
+			target = &listed.Items[i]
+			break
+		}
+	}
+	if target == nil {
+		t.Skip("no non-folder object >= 64 bytes found under prefix")
+	}
+
+	handler := NewPreviewMiddleware(auth)(http.NotFoundHandler())
+	req := httptest.NewRequest(http.MethodGet, "/_preview", nil)
+	q := req.URL.Query()
+	q.Set("bucket", bucket)
+	q.Set("key", target.Name)
+	q.Set("contentType", target.ContentType)
+	req.URL.RawQuery = q.Encode()
+	req.Header.Set("Range", "bytes=0-63")
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusPartialContent {
+		t.Fatalf("live preview range status=%d body=%q, want 206", rec.Code, rec.Body.String())
+	}
+	if rec.Body.Len() != 64 {
+		t.Fatalf("live preview range len=%d, want 64", rec.Body.Len())
+	}
+	t.Logf("Stage 4A live preview range OK: key=%q status=206 contentRange=%q contentType=%q",
+		target.Name, rec.Header().Get("Content-Range"), rec.Header().Get("Content-Type"))
 }

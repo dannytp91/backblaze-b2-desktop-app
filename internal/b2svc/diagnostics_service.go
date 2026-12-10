@@ -105,6 +105,11 @@ func (d *DiagnosticsService) GetReport() DiagnosticsReportDTO {
 				Status:  "supported",
 				Notes:   "Generates signed (1s–7d via Object.AuthURL) or public (Object.URL) links and lists/cancels unfinished large-file uploads via b2.ListUnfinished + Object.Cancel.",
 			},
+			{
+				Feature: "In-App Media & File Preview",
+				Status:  "supported",
+				Notes:   "Streams images, PDFs, audio/video, and text via Wails v3 AssetOptions.Middleware (/_preview) directly from blazer readers without base64 JSON IPC.",
+			},
 		},
 	}
 }

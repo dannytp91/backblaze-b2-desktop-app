@@ -156,6 +156,8 @@ type Bucket interface {
 	CopyObject(ctx context.Context, src ObjectVersion, destKey string) (ObjectItem, error)
 	NewWriter(ctx context.Context, key string, chunkSize, concurrentUploads int) Writer
 	NewReader(ctx context.Context, key string) (Reader, error)
+	NewRangeReader(ctx context.Context, key string, offset, length int64) (Reader, error)
+	GetObjectSize(ctx context.Context, key string) (int64, error)
 	NewReaderByID(ctx context.Context, fileID string) (Reader, error)
 	DeleteObject(ctx context.Context, key, fileID string) error
 }
@@ -628,6 +630,18 @@ func (b *blazerBucket) NewWriter(ctx context.Context, key string, chunkSize, con
 
 func (b *blazerBucket) NewReader(ctx context.Context, key string) (Reader, error) {
 	return b.b.Object(key).NewReader(ctx), nil
+}
+
+func (b *blazerBucket) NewRangeReader(ctx context.Context, key string, offset, length int64) (Reader, error) {
+	return b.b.Object(key).NewRangeReader(ctx, offset, length), nil
+}
+
+func (b *blazerBucket) GetObjectSize(ctx context.Context, key string) (int64, error) {
+	attrs, err := b.b.GetFileInfoByName(ctx, key)
+	if err != nil {
+		return 0, err
+	}
+	return attrs.Size, nil
 }
 
 func (b *blazerBucket) NewReaderByID(ctx context.Context, fileID string) (Reader, error) {

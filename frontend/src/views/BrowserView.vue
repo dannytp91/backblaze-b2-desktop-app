@@ -215,6 +215,78 @@
         </n-space>
       </n-drawer-content>
     </n-drawer>
+
+    <!-- In-App Media / File Preview Modal -->
+    <n-modal
+      v-model:show="previewOpen"
+      preset="card"
+      :title="previewTarget ? baseName(previewTarget.name) : 'Preview'"
+      style="width: min(900px, 92vw)"
+      @after-leave="resetPreview"
+    >
+      <n-space vertical :size="10">
+        <n-text depth="3" style="font-size: 12px; word-break: break-all">
+          {{ previewTarget?.name }}
+          <template v-if="previewTarget"> · {{ formatBytes(previewTarget.size) }}</template>
+        </n-text>
+
+        <n-alert v-if="previewError" type="error">{{ previewError }}</n-alert>
+
+        <div v-if="previewMediaKind === 'image'" style="text-align: center">
+          <img
+            :src="previewSrc"
+            :alt="previewTarget?.name"
+            style="max-width: 100%; max-height: 68vh; object-fit: contain; border-radius: 4px"
+            @error="previewError = 'Failed to load image preview'"
+          />
+        </div>
+
+        <iframe
+          v-else-if="previewMediaKind === 'pdf'"
+          :src="previewSrc"
+          style="width: 100%; height: 68vh; border: 1px solid var(--n-border-color); border-radius: 4px"
+        />
+
+        <video
+          v-else-if="previewMediaKind === 'video'"
+          :src="previewSrc"
+          controls
+          style="width: 100%; max-height: 68vh; border-radius: 4px"
+          @error="previewError = 'Failed to load video preview'"
+        />
+
+        <audio
+          v-else-if="previewMediaKind === 'audio'"
+          :src="previewSrc"
+          controls
+          style="width: 100%"
+          @error="previewError = 'Failed to load audio preview'"
+        />
+
+        <template v-else-if="previewMediaKind === 'text'">
+          <n-spin :show="previewTextLoading">
+            <pre
+              style="max-height: 62vh; overflow: auto; margin: 0; padding: 12px; font-size: 12px; line-height: 1.5; background: rgba(128, 128, 128, 0.08); border-radius: 4px; white-space: pre-wrap; word-break: break-word"
+            >{{ previewTextContent }}</pre>
+          </n-spin>
+          <n-text v-if="previewTextTruncated" depth="3" style="font-size: 12px">
+            Showing first 512 KB. Download file to view full contents.
+          </n-text>
+        </template>
+      </n-space>
+
+      <template #footer>
+        <n-space justify="end">
+          <n-button v-if="previewTarget" size="small" secondary @click="onEdit(previewTarget)">
+            Edit
+          </n-button>
+          <n-button v-if="previewTarget" size="small" secondary @click="onDownload(previewTarget)">
+            Download
+          </n-button>
+          <n-button size="small" type="primary" @click="previewOpen = false">Close</n-button>
+        </n-space>
+      </template>
+    </n-modal>
   </n-space>
 </template>
 
@@ -243,6 +315,7 @@ import { useBrowserStore } from "../stores/browser";
 import { useTransfersStore } from "../stores/transfers";
 import { useEditsStore } from "../stores/edits";
 import { FORMAT_CATEGORIES } from "../utils/formatFilter";
+import { previewKind, previewUrl, type PreviewKind } from "../utils/preview";
 
 const route = useRoute();
 const router = useRouter();
@@ -290,6 +363,13 @@ const columns: DataTableColumns<ObjectItem> = [
           { default: () => displayName(row) },
         );
       }
+      if (previewKind(row.name, row.contentType) !== null) {
+        return h(
+          NButton,
+          { text: true, onClick: () => openPreview(row) },
+          { default: () => displayName(row) },
+        );
+      }
       return displayName(row);
     },
   },
@@ -322,6 +402,9 @@ const columns: DataTableColumns<ObjectItem> = [
     render(row) {
       if (row.isFolder) return "—";
       const menuOptions: DropdownOption[] = [
+        ...(previewKind(row.name, row.contentType) !== null
+          ? [{ label: "Preview", key: "preview" }]
+          : []),
         { label: "Copy / Share URL", key: "share-url" },
         { label: "File Versions", key: "versions" },
         { label: "Rename", key: "rename" },
@@ -543,7 +626,9 @@ async function submitRename() {
 }
 
 function onRowAction(action: string, row: ObjectItem) {
-  if (action === "share-url") {
+  if (action === "preview") {
+    void openPreview(row);
+  } else if (action === "share-url") {
     openShareUrl(row);
   } else if (action === "versions") {
     void openVersions(row);
@@ -552,6 +637,85 @@ function onRowAction(action: string, row: ObjectItem) {
   } else if (action === "delete") {
     confirmDelete(row);
   }
+}
+
+// --- In-App Media / File Preview modal state & actions ---
+const MAX_TEXT_PREVIEW_BYTES = 512 * 1024;
+const previewOpen = ref(false);
+const previewTarget = ref<ObjectItem | null>(null);
+const previewMediaKind = ref<PreviewKind>(null);
+const previewSrc = ref("");
+const previewError = ref("");
+const previewTextContent = ref("");
+const previewTextLoading = ref(false);
+const previewTextTruncated = ref(false);
+let previewAbort: AbortController | null = null;
+
+async function openPreview(row: ObjectItem) {
+  const kind = previewKind(row.name, row.contentType);
+  if (!kind) return;
+  previewAbort?.abort();
+  previewTarget.value = row;
+  previewMediaKind.value = kind;
+  previewSrc.value = previewUrl(bucketName.value, row.name, row.fileId, row.contentType);
+  previewError.value = "";
+  previewTextContent.value = "";
+  previewTextTruncated.value = false;
+  previewOpen.value = true;
+
+  if (kind === "text") {
+    previewTextLoading.value = true;
+    previewAbort = new AbortController();
+    try {
+      const resp = await fetch(previewSrc.value, { signal: previewAbort.signal });
+      if (!resp.ok) {
+        throw new Error(`Preview failed (HTTP ${resp.status})`);
+      }
+      const reader = resp.body?.getReader();
+      if (!reader) {
+        previewTextContent.value = await resp.text();
+        return;
+      }
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (total + value.byteLength > MAX_TEXT_PREVIEW_BYTES) {
+          chunks.push(value.subarray(0, MAX_TEXT_PREVIEW_BYTES - total));
+          previewTextTruncated.value = true;
+          await reader.cancel();
+          break;
+        }
+        chunks.push(value);
+        total += value.byteLength;
+      }
+      const combined = new Uint8Array(chunks.reduce((acc, c) => acc + c.byteLength, 0));
+      let offset = 0;
+      for (const c of chunks) {
+        combined.set(c, offset);
+        offset += c.byteLength;
+      }
+      previewTextContent.value = new TextDecoder("utf-8", { fatal: false }).decode(combined);
+    } catch (err) {
+      if ((err as { name?: string })?.name !== "AbortError") {
+        previewError.value = err instanceof Error ? err.message : String(err);
+      }
+    } finally {
+      previewTextLoading.value = false;
+    }
+  }
+}
+
+function resetPreview() {
+  previewAbort?.abort();
+  previewAbort = null;
+  previewSrc.value = "";
+  previewTarget.value = null;
+  previewMediaKind.value = null;
+  previewError.value = "";
+  previewTextContent.value = "";
+  previewTextTruncated.value = false;
 }
 
 // --- Download / Share URL modal state & actions ---
