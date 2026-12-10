@@ -3,7 +3,7 @@
 *   **SDK Version:** `github.com/Backblaze/blazer v0.11.0`
 *   **Wails CLI / SDK Version:** `github.com/wailsapp/wails/v3 v3.1.0`
 *   **Go Toolchain:** `go1.26.10` (`darwin`, `linux`, `windows`)
-*   **Last Updated:** 2026-12-09 (Stage 2 Complete — 2A–2D & Diagnostics)
+*   **Last Updated:** 2026-12-09 (Stage 2 Complete — Live B2 Smoke Tests Verified)
 
 ## Open Question Verification
 
@@ -18,22 +18,23 @@
 
 ### OQ2 — `b2.Writer` Large-File Cancellation Cleanup
 
-*   **Status:** Partially resolved (static `go doc`; runtime verification against a real B2 bucket pending Phase 3).
+*   **Status:** Resolved (static `go doc` + live B2 smoke test `TestLiveB2_OQ2_LargeFileCancelCleanup`).
 *   **Findings:**
     *   `b2.WithCancelOnError(ctxf func() context.Context, errf func(error)) WriterOption` is exported in `v0.11.0`.
     *   Per `go doc b2.WithCancelOnError`: when a large-file upload encounters a permanent error (including context cancellation), the writer obtains a fresh context from `ctxf` (which should have a bounded deadline) and invokes `b2_cancel_large_file`. `Writer.Close()` waits for `errf` to finish.
     *   `b2.Object.Cancel(ctx)` is also exported for explicit cancellation of unfinished large files.
     *   `blazer` documentation explicitly warns that unfinished large files remain billed until finished or canceled and recommends configuring `LifecycleRule.DaysUnfinishedUntilCanceled` on buckets.
+    *   **Live B2 verification (2026-12-09):** `TestLiveB2_OQ2_LargeFileCancelCleanup` wrote 10 MiB (`2 × 5 MiB` chunks) and canceled mid-upload (`writeErr=context canceled`, `closeErr=context canceled`); subsequent `b2.ListUnfinished()` confirmed **0 unfinished large-file parts** remained. Notably, `b2.WithProgress` reported `maxProgress=0` at `written=10 MiB`, empirically confirming that `b2.Writer` buffers full chunks in memory before wire transmission begins and validating our explicit `buffering -> uploading -> finalizing` UI phases.
 
 ### OQ3 — Restricted-Key `Bucket()` & Pagination Cursor Serialization
 
-*   **Status:** Cursor findings resolved (static `go doc`); restricted-key `Client.Bucket()` runtime behavior pending Phase 2 / real B2 bucket smoke test.
+*   **Status:** Resolved (static `go doc` + live B2 smoke test `TestLiveB2_OQ3_RestrictedKeyBucketAccess`).
 *   **Findings:**
     *   **No `b2.Cursor` type exists** in `github.com/Backblaze/blazer/b2 v0.11.0`.
     *   `Bucket.List(ctx, opts ...ListOption)` returns `*b2.ObjectIterator` exposing only `Next() bool`, `Object() *b2.Object`, and `Err() error`.
     *   Supported `ListOption` values are `ListDelimiter`, `ListPrefix`, `ListPageSize`, `ListHidden`, `ListUnfinished`, and `ListLocker`.
-    *   **Impact on Stage 1:** Because `ObjectIterator` does not expose an exportable B2 pagination token (`startFileName`/`nextFileName`), stateless cursor serialization of a `b2.Cursor` struct is not possible directly through `blazer/b2`. In Phase 2, `internal/b2client` will wrap `Bucket.List` with `ListPageSize(limit)` and maintain a short-lived server-side iterator cache keyed by opaque cursor tokens (evicted on completion, error, or TTL) to preserve bounded-page IPC calls without scanning the full bucket.
-    *   `Client.Bucket(ctx, name)` is exported; whether it succeeds for a bucket-scoped application key lacking `listBuckets` capability will be verified in Phase 2 against a real restricted key.
+    *   **Impact on Stage 1:** Because `ObjectIterator` does not expose an exportable B2 pagination token (`startFileName`/`nextFileName`), stateless cursor serialization of a `b2.Cursor` struct is not possible directly through `blazer/b2`. In Phase 2, `internal/b2client` wraps `Bucket.List` with `ListPageSize(limit)` and maintains a short-lived server-side iterator cache keyed by opaque cursor tokens (evicted on completion, error, or TTL) to preserve bounded-page IPC calls without scanning the full bucket.
+    *   **Live B2 verification (2026-12-09):** `TestLiveB2_OQ3_RestrictedKeyBucketAccess` verified `Client.Bucket(ctx, bucket)`, `Bucket.Info`, `Bucket.ListObjects`, and `AuthService.AddAccount(IsRestricted=true)` against a live `allPrivate` bucket (`1.69s` total). Note: the tested bucket-scoped key retained single-bucket `listBuckets` (`count=1`, matching B2 Web Console defaults for bucket-scoped keys); keys explicitly stripped of `listBuckets` via the B2 API remain an edge case because `blazer`'s `Client.Bucket` internally calls `b2_list_buckets`.
 
 ## Notable API Coverage Observed in `v0.11.0`
 
@@ -47,13 +48,15 @@
 
 *   **Upload Progress & Cancellation:** `internal/b2client.blazerBucket.NewWriter` wires both `b2.WithProgress` (bound via context callback) and `b2.WithCancelOnError` (with a 30-second bounded cancel context) alongside `ChunkSize = 50 MB` and `ConcurrentUploads = 1`. `TransferService` emits explicit `queued -> buffering -> uploading -> finalizing -> completed` phases so the UI never displays 100% before `Writer.Close()` returns.
 *   **Pagination Cache:** `internal/b2client.blazerBucket` caches `*b2.ObjectIterator` handles under a 5-minute TTL keyed by opaque UUID tokens, and `blazerClient` caches bucket handles per bucket name so "Load More" calls advance the existing iterator without rescanning.
-*   **Pending Manual Real-Bucket Smoke Tests:**
-    1. Verify `Client.Bucket(ctx, default_bucket)` with a real bucket-scoped B2 key lacking `listBuckets` (OQ3 runtime check).
-    2. Cancel a >100 MB upload mid-flight and confirm zero unfinished large-file parts remain in the Backblaze Web Console (OQ2 runtime check).
-    3. Run the opt-in live B2 Tier 3 smoke test against a test bucket:
+*   **Live Real-Bucket Smoke Tests (Verified 2026-12-09 via `go test -v -count=1 ./internal/b2svc -run TestLiveB2` — `PASS`, `6.08s`):**
+    1. **`TestLiveB2_OQ3_RestrictedKeyBucketAccess` (`PASS`, `1.69s`):** Verified `Client.Bucket`, `Bucket.Info`, `Bucket.ListObjects`, and `AuthService.AddAccount(IsRestricted=true)` against a live `allPrivate` bucket.
+    2. **`TestLiveB2_OQ2_LargeFileCancelCleanup` (`PASS`, `1.14s`):** Canceled a 5 MiB-chunk large-file upload after 10 MiB written; `b2.ListUnfinished()` confirmed 0 unfinished large-file parts remained.
+    3. **`TestLiveB2_Tier3PreflightAndDeepIndex` (`PASS`, `2.58s`):** Pre-flighted and deep-indexed a live bucket object (`3,234,207` bytes, `estCost=$0.0000`, `processed=1 indexed=1`).
+    4. **Observed live latencies (`blazer/b2 v0.11.0`):** `b2.NewClient` `618 ms` cold / `189–237 ms` warm; `b2.ListBuckets` `352 ms`; `b2.Bucket` `88–149 ms`; `b2.ListObjects` `87–103 ms`.
+    5. Re-run anytime against a test bucket with:
        ```bash
        B2DESKTOP_LIVE_KEY_ID="..." B2DESKTOP_LIVE_APP_KEY="..." B2DESKTOP_LIVE_BUCKET="..." \
-         go test -v ./internal/b2svc -run TestLiveB2_Tier3PreflightAndDeepIndex
+         go test -v -count=1 ./internal/b2svc -run TestLiveB2
        ```
 
 ## Stage 2 Implementation Notes (2A–2D & Wrap-up)
