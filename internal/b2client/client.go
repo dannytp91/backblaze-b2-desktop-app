@@ -34,6 +34,17 @@ type ObjectItem struct {
 	IsFolder        bool   `json:"isFolder"`
 }
 
+// ObjectVersion represents a single historical or active version (including hide markers) of a key.
+type ObjectVersion struct {
+	Name            string `json:"name"`
+	FileID          string `json:"fileId"`
+	ContentType     string `json:"contentType"`
+	Size            int64  `json:"size"`
+	UploadTimestamp int64  `json:"uploadTimestamp"`
+	Action          string `json:"action"` // "upload", "hide", "start", "unknown"
+	IsLatest        bool   `json:"isLatest"`
+}
+
 // ListResult holds one page of prefix listing results.
 type ListResult struct {
 	Items      []ObjectItem `json:"items"`
@@ -62,15 +73,18 @@ type Client interface {
 	CreateBucket(ctx context.Context, name, bucketType string) (BucketInfo, error)
 }
 
-// Bucket is the narrow Stage 1 B2 bucket interface.
+// Bucket is the narrow B2 bucket interface.
 type Bucket interface {
 	Name() string
 	Info(ctx context.Context) (BucketInfo, error)
 	Delete(ctx context.Context) error
 	UpdateType(ctx context.Context, bucketType string) error
 	ListObjects(ctx context.Context, prefix, cursor string, limit int) (ListResult, error)
+	ListVersions(ctx context.Context, key string) ([]ObjectVersion, error)
+	CopyObject(ctx context.Context, sourceFileID, destKey string) (ObjectItem, error)
 	NewWriter(ctx context.Context, key string, chunkSize, concurrentUploads int) Writer
 	NewReader(ctx context.Context, key string) (Reader, error)
+	NewReaderByID(ctx context.Context, fileID string) (Reader, error)
 	DeleteObject(ctx context.Context, key, fileID string) error
 }
 
@@ -383,6 +397,85 @@ func (b *blazerBucket) NewWriter(ctx context.Context, key string, chunkSize, con
 
 func (b *blazerBucket) NewReader(ctx context.Context, key string) (Reader, error) {
 	return b.b.Object(key).NewReader(ctx), nil
+}
+
+func (b *blazerBucket) NewReaderByID(ctx context.Context, fileID string) (Reader, error) {
+	return b.b.DownloadFileByID(ctx, fileID)
+}
+
+func (b *blazerBucket) ListVersions(ctx context.Context, key string) ([]ObjectVersion, error) {
+	start := time.Now()
+	iter := b.b.List(ctx, b2.ListPrefix(key), b2.ListHidden())
+	var versions []ObjectVersion
+	for iter.Next() {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		obj := iter.Object()
+		if obj.Name() > key {
+			break
+		}
+		if obj.Name() != key {
+			continue
+		}
+		attrs, err := obj.Attrs(ctx)
+		if err != nil {
+			slog.Info("b2.ListVersions", "bucket", b.b.Name(), "key", key, "duration_ms", time.Since(start).Milliseconds(), "err", err)
+			return nil, err
+		}
+		versions = append(versions, ObjectVersion{
+			Name:            obj.Name(),
+			FileID:          obj.ID(),
+			ContentType:     attrs.ContentType,
+			Size:            attrs.Size,
+			UploadTimestamp: attrs.UploadTimestamp.UnixMilli(),
+			Action:          objectStateToAction(attrs.Status),
+			IsLatest:        len(versions) == 0,
+		})
+	}
+	if err := iter.Err(); err != nil {
+		slog.Info("b2.ListVersions", "bucket", b.b.Name(), "key", key, "duration_ms", time.Since(start).Milliseconds(), "err", err)
+		return nil, err
+	}
+	slog.Info("b2.ListVersions", "bucket", b.b.Name(), "key", key, "count", len(versions), "duration_ms", time.Since(start).Milliseconds())
+	return versions, nil
+}
+
+func objectStateToAction(state b2.ObjectState) string {
+	switch state {
+	case b2.Uploaded:
+		return "upload"
+	case b2.Hider:
+		return "hide"
+	case b2.Started:
+		return "start"
+	default:
+		return "unknown"
+	}
+}
+
+func (b *blazerBucket) CopyObject(ctx context.Context, sourceFileID, destKey string) (ObjectItem, error) {
+	start := time.Now()
+	obj, err := b.b.Copy(ctx, sourceFileID, destKey)
+	slog.Info("b2.Bucket.Copy", "bucket", b.b.Name(), "source_file_id", sourceFileID, "dest", destKey, "duration_ms", time.Since(start).Milliseconds(), "err", err)
+	if err != nil {
+		return ObjectItem{}, err
+	}
+	attrs, err := obj.Attrs(ctx)
+	if err != nil {
+		return ObjectItem{
+			Name:   obj.Name(),
+			FileID: obj.ID(),
+		}, nil
+	}
+	return ObjectItem{
+		Name:            obj.Name(),
+		FileID:          obj.ID(),
+		ContentType:     attrs.ContentType,
+		Size:            attrs.Size,
+		UploadTimestamp: attrs.UploadTimestamp.UnixMilli(),
+		IsFolder:        false,
+	}, nil
 }
 
 func (b *blazerBucket) DeleteObject(ctx context.Context, key, fileID string) error {

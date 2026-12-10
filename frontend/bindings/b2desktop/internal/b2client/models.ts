@@ -34,3 +34,20 @@ export interface ObjectItem {
     "uploadTimestamp": number;
     "isFolder": boolean;
 }
+
+/**
+ * ObjectVersion represents a single historical or active version (including hide markers) of a key.
+ */
+export interface ObjectVersion {
+    "name": string;
+    "fileId": string;
+    "contentType": string;
+    "size": number;
+    "uploadTimestamp": number;
+
+    /**
+     * "upload", "hide", "start", "unknown"
+     */
+    "action": string;
+    "isLatest": boolean;
+}
