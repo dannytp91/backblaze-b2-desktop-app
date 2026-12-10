@@ -29,6 +29,13 @@ export function DeleteBucket(name: string): $CancellablePromise<void> {
 }
 
 /**
+ * GetBucketRules returns the lifecycle and CORS rules configured on bucket name.
+ */
+export function GetBucketRules(name: string): $CancellablePromise<b2client$0.BucketRules> {
+    return $Call.ByID(264724610, name);
+}
+
+/**
  * ListBuckets returns buckets for the active account, falling back to default_bucket
  * when a restricted key lacks listBuckets permission.
  */
@@ -41,4 +48,18 @@ export function ListBuckets(): $CancellablePromise<b2client$0.BucketInfo[] | nul
  */
 export function UpdateBucketType(name: string, bucketType: string): $CancellablePromise<void> {
     return $Call.ByID(2663644184, name, bucketType);
+}
+
+/**
+ * UpdateCORSRules validates and replaces the CORS rules on bucket name.
+ */
+export function UpdateCORSRules(name: string, rules: b2client$0.CORSRule[] | null): $CancellablePromise<void> {
+    return $Call.ByID(1301414934, name, rules);
+}
+
+/**
+ * UpdateLifecycleRules validates and replaces the lifecycle rules on bucket name.
+ */
+export function UpdateLifecycleRules(name: string, rules: b2client$0.LifecycleRule[] | null): $CancellablePromise<void> {
+    return $Call.ByID(2875100317, name, rules);
 }

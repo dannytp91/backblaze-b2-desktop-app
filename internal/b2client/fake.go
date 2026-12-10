@@ -57,10 +57,12 @@ type FakeObject struct {
 	Data            []byte
 }
 
-// FakeClient is an in-memory B2 Client supporting restricted-key errors and bucket ops.
+// FakeClient is an in-memory B2 Client supporting restricted-key errors and bucket/key ops.
 type FakeClient struct {
 	mu             sync.RWMutex
 	Buckets        map[string]*FakeBucket
+	Keys           []AppKeyInfo
+	keySeq         int
 	ListBucketsErr error
 	BucketErr      error
 }
@@ -143,14 +145,93 @@ func (c *FakeClient) CreateBucket(ctx context.Context, name, bucketType string) 
 	return BucketInfo{Name: b.name, ID: b.id, Type: b.bType}, nil
 }
 
-// FakeBucket is an in-memory Bucket supporting prefix/delimiter pagination and cancelable I/O.
+func (c *FakeClient) ListKeys(ctx context.Context, limit int, cursor string) ([]AppKeyInfo, string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	offset := 0
+	if cursor != "" {
+		parsed, err := strconv.Atoi(cursor)
+		if err != nil || parsed < 0 {
+			return nil, "", errors.New("invalid cursor")
+		}
+		offset = parsed
+	}
+	if offset >= len(c.Keys) {
+		return []AppKeyInfo{}, "", nil
+	}
+	end := offset + limit
+	next := ""
+	if end < len(c.Keys) {
+		next = strconv.Itoa(end)
+	} else {
+		end = len(c.Keys)
+	}
+	out := make([]AppKeyInfo, 0, end-offset)
+	for _, k := range c.Keys[offset:end] {
+		cp := k
+		cp.Secret = ""
+		out = append(out, cp)
+	}
+	return out, next, nil
+}
+
+func (c *FakeClient) CreateKey(ctx context.Context, opts CreateKeyOptions) (AppKeyInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return AppKeyInfo{}, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.keySeq++
+	var expires int64
+	if opts.ValidSeconds > 0 {
+		expires = time.Now().Add(time.Duration(opts.ValidSeconds) * time.Second).UnixMilli()
+	}
+	key := AppKeyInfo{
+		ID:           fmt.Sprintf("key-%04d", c.keySeq),
+		Name:         opts.Name,
+		Capabilities: append([]string(nil), opts.Capabilities...),
+		BucketIDs:    append([]string(nil), opts.BucketIDs...),
+		Prefix:       opts.Prefix,
+		Expires:      expires,
+		Secret:       fmt.Sprintf("secret-%04d", c.keySeq),
+	}
+	stored := key
+	stored.Secret = ""
+	c.Keys = append(c.Keys, stored)
+	return key, nil
+}
+
+func (c *FakeClient) DeleteKey(ctx context.Context, keyID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i, k := range c.Keys {
+		if k.ID == keyID {
+			c.Keys = append(c.Keys[:i], c.Keys[i+1:]...)
+			return nil
+		}
+	}
+	return fmt.Errorf("application key %q not found", keyID)
+}
+
+// FakeBucket is an in-memory Bucket supporting prefix/delimiter pagination, rules, and cancelable I/O.
 type FakeBucket struct {
-	mu      sync.RWMutex
-	name    string
-	id      string
-	bType   string
-	objects map[string][]FakeObject
-	client  *FakeClient
+	mu             sync.RWMutex
+	name           string
+	id             string
+	bType          string
+	lifecycleRules []LifecycleRule
+	corsRules      []CORSRule
+	objects        map[string][]FakeObject
+	client         *FakeClient
 }
 
 func (b *FakeBucket) PutObject(obj FakeObject) {
@@ -194,6 +275,38 @@ func (b *FakeBucket) UpdateType(ctx context.Context, bucketType string) error {
 	}
 	b.mu.Lock()
 	b.bType = bucketType
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *FakeBucket) GetRules(ctx context.Context) (BucketRules, error) {
+	if err := ctx.Err(); err != nil {
+		return BucketRules{}, err
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return BucketRules{
+		LifecycleRules: append([]LifecycleRule{}, b.lifecycleRules...),
+		CORSRules:      append([]CORSRule{}, b.corsRules...),
+	}, nil
+}
+
+func (b *FakeBucket) UpdateLifecycleRules(ctx context.Context, rules []LifecycleRule) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	b.lifecycleRules = append([]LifecycleRule{}, rules...)
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *FakeBucket) UpdateCORSRules(ctx context.Context, rules []CORSRule) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	b.corsRules = append([]CORSRule{}, rules...)
 	b.mu.Unlock()
 	return nil
 }
