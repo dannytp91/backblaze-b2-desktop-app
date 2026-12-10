@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"b2desktop/internal/b2client"
 )
@@ -244,7 +245,7 @@ func (s *FileService) RenameObject(bucket, oldKey, sourceFileID, newKey string, 
 		return b2client.ObjectItem{}, fmt.Errorf("copy to %q failed (original untouched): %w", newKey, err)
 	}
 
-	if delErr := b.DeleteObject(ctx, oldKey, sourceFileID); delErr != nil {
+	if delErr := deleteWithRetry(ctx, b, oldKey, sourceFileID); delErr != nil {
 		if s.indexer != nil {
 			s.indexer.IndexListedItems(ctx, acct.ID, bucket, []b2client.ObjectItem{copied})
 		}
@@ -258,7 +259,7 @@ func (s *FileService) RenameObject(bucket, oldKey, sourceFileID, newKey string, 
 			if v.FileID == sourceFileID {
 				continue
 			}
-			if err := b.DeleteObject(ctx, oldKey, v.FileID); err != nil {
+			if err := deleteWithRetry(ctx, b, oldKey, v.FileID); err != nil {
 				failedIDs = append(failedIDs, v.FileID)
 				deleteErrs = append(deleteErrs, err)
 			}
@@ -295,6 +296,25 @@ func findVersion(versions []b2client.ObjectVersion, fileID string) (b2client.Obj
 		}
 	}
 	return b2client.ObjectVersion{}, false
+}
+
+// deleteWithRetry retries transient B2 delete failures up to 2 times with short backoff.
+func deleteWithRetry(ctx context.Context, b b2client.Bucket, key, fileID string) error {
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		err = b.DeleteObject(ctx, key, fileID)
+		if err == nil || b2client.IsPermissionDenied(err) || ctx.Err() != nil {
+			return err
+		}
+		if attempt < 2 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Duration(attempt+1) * 150 * time.Millisecond):
+			}
+		}
+	}
+	return err
 }
 
 // DeleteObject deletes the specific listed object version (fileID) in bucket.

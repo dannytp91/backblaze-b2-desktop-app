@@ -448,6 +448,8 @@ async function submitRename() {
     await reload();
   } catch (err) {
     renameError.value = err instanceof Error ? err.message : String(err);
+    // Refresh in case the copy succeeded before a partial delete failure.
+    void reload();
   } finally {
     renameSubmitting.value = false;
   }
