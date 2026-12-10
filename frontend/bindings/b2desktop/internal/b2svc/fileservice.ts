@@ -19,6 +19,13 @@ import * as b2client$0 from "../b2client/models.js";
 import * as $models from "./models.js";
 
 /**
+ * CancelUnfinishedUpload cancels an unfinished large-file upload (b2_cancel_large_file) to stop storage billing.
+ */
+export function CancelUnfinishedUpload(bucket: string, key: string, fileID: string): $CancellablePromise<void> {
+    return $Call.ByID(789199753, bucket, key, fileID);
+}
+
+/**
  * DeleteObject deletes the specific listed object version (fileID) in bucket.
  */
 export function DeleteObject(bucket: string, key: string, fileID: string): $CancellablePromise<void> {
@@ -33,10 +40,25 @@ export function DownloadVersion(bucket: string, fileID: string, destPath: string
 }
 
 /**
+ * GetDownloadURL generates a signed (presigned) or public B2 download URL for key.
+ * Pass validSeconds=0 for an unsigned public URL (allPublic buckets only), or 1..604800 (7 days) for a signed URL.
+ */
+export function GetDownloadURL(bucket: string, key: string, validSeconds: number, asAttachment: boolean): $CancellablePromise<b2client$0.DownloadURLResult> {
+    return $Call.ByID(196066870, bucket, key, validSeconds, asAttachment);
+}
+
+/**
  * ListObjects lists one bounded page of synthetic folders and objects under prefix.
  */
 export function ListObjects(bucket: string, prefix: string, cursor: string, limit: number): $CancellablePromise<b2client$0.ListResult> {
     return $Call.ByID(1765471821, bucket, prefix, cursor, limit);
+}
+
+/**
+ * ListUnfinishedUploads lists in-progress or orphaned large-file uploads in bucket under optional prefix.
+ */
+export function ListUnfinishedUploads(bucket: string, prefix: string): $CancellablePromise<b2client$0.UnfinishedUpload[] | null> {
+    return $Call.ByID(370254064, bucket, prefix);
 }
 
 /**

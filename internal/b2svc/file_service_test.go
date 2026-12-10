@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"b2desktop/internal/b2client"
@@ -280,5 +281,90 @@ func TestDeleteWithRetry(t *testing.T) {
 	}
 	if denied.attempts != 1 {
 		t.Fatalf("permission denied attempts=%d, want 1", denied.attempts)
+	}
+}
+
+func TestFileService_GetDownloadURL(t *testing.T) {
+	repo := newMemAccountRepo()
+	credStore := creds.NewMemoryStore()
+	factory := b2client.NewFakeFactory()
+	fc := b2client.NewFakeClient()
+	fc.AddBucket("priv", "allPrivate")
+	fc.AddBucket("pub", "allPublic")
+	factory.Register("k1", "s1", fc)
+
+	auth := NewAuthService(repo, credStore, factory)
+	if _, err := auth.AddAccount(AddAccountRequest{Label: "Std", KeyID: "k1", AppKey: "s1"}); err != nil {
+		t.Fatalf("AddAccount: %v", err)
+	}
+	svc := NewFileService(auth)
+
+	// Signed URL on private bucket with attachment.
+	res, err := svc.GetDownloadURL("priv", "docs/a.pdf", 3600, true)
+	if err != nil {
+		t.Fatalf("signed private url: %v", err)
+	}
+	if !res.IsSigned || res.ExpiresAt == 0 || !strings.Contains(res.URL, "Authorization=") || !strings.Contains(res.URL, "b2ContentDisposition=attachment") {
+		t.Fatalf("unexpected signed url result: %+v", res)
+	}
+
+	// Zero expiry rejected on private bucket.
+	if _, err := svc.GetDownloadURL("priv", "docs/a.pdf", 0, false); err == nil {
+		t.Fatal("expected error for zero expiry on private bucket")
+	}
+
+	// Zero expiry returns unsigned public URL on allPublic bucket.
+	pubRes, err := svc.GetDownloadURL("pub", "img/logo.png", 0, false)
+	if err != nil {
+		t.Fatalf("public url: %v", err)
+	}
+	if pubRes.IsSigned || pubRes.ExpiresAt != 0 || strings.Contains(pubRes.URL, "Authorization=") {
+		t.Fatalf("unexpected public url result: %+v", pubRes)
+	}
+
+	// Over-7-day expiry rejected.
+	if _, err := svc.GetDownloadURL("priv", "docs/a.pdf", 7*24*3600+1, false); err == nil {
+		t.Fatal("expected error for duration > 7 days")
+	}
+	// Negative expiry rejected.
+	if _, err := svc.GetDownloadURL("priv", "docs/a.pdf", -10, false); err == nil {
+		t.Fatal("expected error for negative duration")
+	}
+}
+
+func TestFileService_UnfinishedUploads(t *testing.T) {
+	repo := newMemAccountRepo()
+	credStore := creds.NewMemoryStore()
+	factory := b2client.NewFakeFactory()
+	fc := b2client.NewFakeClient()
+	bkt := fc.AddBucket("media", "allPrivate")
+	bkt.PutUnfinished(b2client.UnfinishedUpload{Name: "videos/a.mp4", FileID: "u-1", ContentType: "video/mp4"})
+	bkt.PutUnfinished(b2client.UnfinishedUpload{Name: "archives/b.tar", FileID: "u-2", ContentType: "application/x-tar"})
+	factory.Register("k1", "s1", fc)
+
+	auth := NewAuthService(repo, credStore, factory)
+	if _, err := auth.AddAccount(AddAccountRequest{Label: "Std", KeyID: "k1", AppKey: "s1"}); err != nil {
+		t.Fatalf("AddAccount: %v", err)
+	}
+	svc := NewFileService(auth)
+
+	all, err := svc.ListUnfinishedUploads("media", "")
+	if err != nil || len(all) != 2 {
+		t.Fatalf("ListUnfinishedUploads all: len=%d err=%v", len(all), err)
+	}
+	vids, err := svc.ListUnfinishedUploads("media", "videos/")
+	if err != nil || len(vids) != 1 || vids[0].FileID != "u-1" {
+		t.Fatalf("ListUnfinishedUploads prefix: %+v err=%v", vids, err)
+	}
+
+	if err := svc.CancelUnfinishedUpload("media", "videos/a.mp4", "u-1"); err != nil {
+		t.Fatalf("CancelUnfinishedUpload: %v", err)
+	}
+	if err := svc.CancelUnfinishedUpload("media", "videos/a.mp4", "u-1"); err == nil {
+		t.Fatal("expected error canceling already-canceled upload")
+	}
+	rem, err := svc.ListUnfinishedUploads("media", "")
+	if err != nil || len(rem) != 1 || rem[0].FileID != "u-2" {
+		t.Fatalf("remaining unfinished: %+v err=%v", rem, err)
 	}
 }

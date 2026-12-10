@@ -18,6 +18,9 @@
       </n-space>
 
       <n-space>
+        <n-button size="small" secondary @click="openUnfinished">
+          Unfinished Uploads
+        </n-button>
         <n-button size="small" type="primary" @click="onUpload">
           Upload File
         </n-button>
@@ -134,6 +137,84 @@
         </n-space>
       </template>
     </n-modal>
+
+    <!-- Download / Share URL Modal -->
+    <n-modal v-model:show="urlOpen" preset="dialog" title="Download / Share URL" style="width: 560px">
+      <n-space vertical :size="12" style="margin-top: 8px">
+        <n-text depth="3" style="font-size: 12px; word-break: break-all">
+          {{ urlTarget?.name }}
+        </n-text>
+        <n-space align="center">
+          <n-select
+            v-model:value="urlValidSeconds"
+            :options="urlExpiryOptions"
+            style="width: 240px"
+            :disabled="urlLoading"
+          />
+          <n-checkbox
+            v-model:checked="urlAsAttachment"
+            :disabled="urlLoading || urlValidSeconds === 0"
+          >
+            Force download (attachment)
+          </n-checkbox>
+        </n-space>
+        <n-space>
+          <n-button type="primary" size="small" :loading="urlLoading" @click="generateUrl">
+            Generate URL
+          </n-button>
+          <n-button v-if="urlResult" size="small" secondary @click="copyGeneratedUrl">
+            Copy URL
+          </n-button>
+        </n-space>
+        <n-alert v-if="urlError" type="error">{{ urlError }}</n-alert>
+        <template v-if="urlResult">
+          <n-input
+            :value="urlResult.url"
+            type="textarea"
+            :autosize="{ minRows: 2, maxRows: 4 }"
+            readonly
+          />
+          <n-text depth="3" style="font-size: 12px">
+            <template v-if="urlResult.isSigned">
+              Signed URL — expires {{ new Date(urlResult.expiresAt).toLocaleString() }}
+            </template>
+            <template v-else>
+              Public bucket URL (no expiration)
+            </template>
+          </n-text>
+        </template>
+      </n-space>
+      <template #action>
+        <n-button @click="urlOpen = false">Close</n-button>
+      </template>
+    </n-modal>
+
+    <!-- Unfinished Large-File Uploads Drawer -->
+    <n-drawer v-model:show="unfinishedOpen" :width="680" placement="right">
+      <n-drawer-content :title="`Unfinished Uploads — ${bucketName}`" closable>
+        <n-space vertical :size="12">
+          <n-space align="center" justify="space-between">
+            <n-text depth="3" style="font-size: 12px">
+              Incomplete large-file uploads incur B2 storage charges until completed or canceled.
+            </n-text>
+            <n-button size="small" :loading="unfinishedLoading" @click="loadUnfinished">
+              Refresh
+            </n-button>
+          </n-space>
+
+          <n-alert v-if="unfinishedError" type="error">{{ unfinishedError }}</n-alert>
+
+          <n-data-table
+            :columns="unfinishedColumns"
+            :data="unfinishedList"
+            :loading="unfinishedLoading"
+            :row-key="(row: UnfinishedUpload) => row.fileId"
+            :bordered="true"
+            size="small"
+          />
+        </n-space>
+      </n-drawer-content>
+    </n-drawer>
   </n-space>
 </template>
 
@@ -152,7 +233,12 @@ import {
 } from "naive-ui";
 import * as FileService from "../../bindings/b2desktop/internal/b2svc/fileservice";
 import * as TransferService from "../../bindings/b2desktop/internal/b2svc/transferservice";
-import type { ObjectItem, ObjectVersion } from "../../bindings/b2desktop/internal/b2client/models";
+import type {
+  DownloadURLResult,
+  ObjectItem,
+  ObjectVersion,
+  UnfinishedUpload,
+} from "../../bindings/b2desktop/internal/b2client/models";
 import { useBrowserStore } from "../stores/browser";
 import { useTransfersStore } from "../stores/transfers";
 import { useEditsStore } from "../stores/edits";
@@ -236,6 +322,7 @@ const columns: DataTableColumns<ObjectItem> = [
     render(row) {
       if (row.isFolder) return "—";
       const menuOptions: DropdownOption[] = [
+        { label: "Copy / Share URL", key: "share-url" },
         { label: "File Versions", key: "versions" },
         { label: "Rename", key: "rename" },
         { type: "divider", key: "d1" },
@@ -456,13 +543,138 @@ async function submitRename() {
 }
 
 function onRowAction(action: string, row: ObjectItem) {
-  if (action === "versions") {
+  if (action === "share-url") {
+    openShareUrl(row);
+  } else if (action === "versions") {
     void openVersions(row);
   } else if (action === "rename") {
     openRename(row);
   } else if (action === "delete") {
     confirmDelete(row);
   }
+}
+
+// --- Download / Share URL modal state & actions ---
+const urlOpen = ref(false);
+const urlTarget = ref<ObjectItem | null>(null);
+const urlValidSeconds = ref<number>(3600);
+const urlAsAttachment = ref(false);
+const urlLoading = ref(false);
+const urlError = ref("");
+const urlResult = ref<DownloadURLResult | null>(null);
+
+const urlExpiryOptions = [
+  { label: "15 minutes (signed)", value: 900 },
+  { label: "1 hour (signed)", value: 3600 },
+  { label: "24 hours (signed)", value: 86400 },
+  { label: "7 days — B2 max (signed)", value: 604800 },
+  { label: "Public URL (no expiry, allPublic)", value: 0 },
+];
+
+function openShareUrl(row: ObjectItem) {
+  urlTarget.value = row;
+  urlValidSeconds.value = 3600;
+  urlAsAttachment.value = false;
+  urlError.value = "";
+  urlResult.value = null;
+  urlOpen.value = true;
+}
+
+async function generateUrl() {
+  if (!urlTarget.value) return;
+  urlLoading.value = true;
+  urlError.value = "";
+  try {
+    urlResult.value = await FileService.GetDownloadURL(
+      bucketName.value,
+      urlTarget.value.name,
+      urlValidSeconds.value,
+      urlValidSeconds.value > 0 && urlAsAttachment.value,
+    );
+  } catch (err) {
+    urlResult.value = null;
+    urlError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    urlLoading.value = false;
+  }
+}
+
+async function copyGeneratedUrl() {
+  if (!urlResult.value) return;
+  try {
+    await navigator.clipboard.writeText(urlResult.value.url);
+    message.success("URL copied to clipboard");
+  } catch {
+    message.error("Clipboard copy failed; select and copy manually");
+  }
+}
+
+// --- Unfinished Large-File Uploads drawer state & actions ---
+const unfinishedOpen = ref(false);
+const unfinishedList = ref<UnfinishedUpload[]>([]);
+const unfinishedLoading = ref(false);
+const unfinishedError = ref("");
+
+const unfinishedColumns: DataTableColumns<UnfinishedUpload> = [
+  {
+    title: "Object Key",
+    key: "name",
+    ellipsis: { tooltip: true },
+  },
+  {
+    title: "Started",
+    key: "uploadTimestamp",
+    width: 170,
+    render: (u) => (u.uploadTimestamp ? new Date(u.uploadTimestamp).toLocaleString() : "—"),
+  },
+  {
+    title: "Action",
+    key: "action",
+    width: 100,
+    render(u) {
+      return h(
+        NButton,
+        { size: "tiny", type: "error", secondary: true, onClick: () => confirmCancelUnfinished(u) },
+        { default: () => "Cancel" },
+      );
+    },
+  },
+];
+
+async function openUnfinished() {
+  unfinishedOpen.value = true;
+  await loadUnfinished();
+}
+
+async function loadUnfinished() {
+  unfinishedLoading.value = true;
+  unfinishedError.value = "";
+  try {
+    const list = await FileService.ListUnfinishedUploads(bucketName.value, "");
+    unfinishedList.value = list ?? [];
+  } catch (err) {
+    unfinishedError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    unfinishedLoading.value = false;
+  }
+}
+
+function confirmCancelUnfinished(u: UnfinishedUpload) {
+  dialog.warning({
+    title: "Cancel Unfinished Upload",
+    content: `Cancel unfinished large-file upload "${u.name}" (${u.fileId}) and discard uploaded parts?`,
+    positiveText: "Cancel Upload",
+    negativeText: "Keep",
+    onPositiveClick: async () => {
+      try {
+        await FileService.CancelUnfinishedUpload(bucketName.value, u.name, u.fileId);
+        message.success(`Canceled unfinished upload ${baseName(u.name)}`);
+        await loadUnfinished();
+      } catch (err) {
+        message.error(err instanceof Error ? err.message : String(err));
+      }
+    },
+  });
 }
 
 function baseName(path: string): string {

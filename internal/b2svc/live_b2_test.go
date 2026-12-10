@@ -3,6 +3,7 @@ package b2svc
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"sync/atomic"
 	"testing"
@@ -225,4 +226,63 @@ func TestLiveB2_Tier3PreflightAndDeepIndex(t *testing.T) {
 		_ = searchSvc.CancelDeepIndex()
 		t.Fatal("live deep index timed out after 2m")
 	}
+}
+
+// TestLiveB2_Stage3C_DownloadURLAndUnfinished verifies signed download URL generation (with HTTP HEAD)
+// and ListUnfinishedUploads against a real Backblaze B2 bucket.
+func TestLiveB2_Stage3C_DownloadURLAndUnfinished(t *testing.T) {
+	keyID, appKey, bucket, prefix := liveB2Env(t, false)
+
+	auth := NewAuthService(newMemAccountRepo(), creds.NewMemoryStore(), b2client.NewBlazerFactory())
+	if _, err := auth.AddAccount(AddAccountRequest{
+		Label:         "LiveStage3C",
+		KeyID:         keyID,
+		AppKey:        appKey,
+		IsRestricted:  true,
+		DefaultBucket: bucket,
+	}); err != nil {
+		t.Fatalf("AddAccount: %v", err)
+	}
+	fileSvc := NewFileService(auth)
+
+	unfinished, err := fileSvc.ListUnfinishedUploads(bucket, prefix)
+	if err != nil {
+		t.Fatalf("ListUnfinishedUploads: %v", err)
+	}
+	t.Logf("live unfinished uploads in %q (prefix=%q): count=%d", bucket, prefix, len(unfinished))
+
+	listed, err := fileSvc.ListObjects(bucket, prefix, "", 10)
+	if err != nil {
+		t.Fatalf("ListObjects: %v", err)
+	}
+	var targetKey string
+	for _, it := range listed.Items {
+		if !it.IsFolder {
+			targetKey = it.Name
+			break
+		}
+	}
+	if targetKey == "" {
+		t.Log("no non-folder object found under prefix; skipping AuthURL HTTP check")
+		return
+	}
+
+	urlRes, err := fileSvc.GetDownloadURL(bucket, targetKey, 300, true)
+	if err != nil {
+		t.Fatalf("GetDownloadURL(%q): %v", targetKey, err)
+	}
+	if !urlRes.IsSigned || urlRes.URL == "" {
+		t.Fatalf("expected signed URL, got %+v", urlRes)
+	}
+
+	httpClient := &http.Client{Timeout: 15 * time.Second}
+	resp, err := httpClient.Head(urlRes.URL)
+	if err != nil {
+		t.Fatalf("HEAD signed URL: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("HEAD signed URL status=%d, want 200", resp.StatusCode)
+	}
+	t.Logf("Stage 3C live signed URL verified (HTTP 200) for %q", targetKey)
 }

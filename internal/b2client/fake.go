@@ -231,7 +231,20 @@ type FakeBucket struct {
 	lifecycleRules []LifecycleRule
 	corsRules      []CORSRule
 	objects        map[string][]FakeObject
+	unfinished     []UnfinishedUpload
 	client         *FakeClient
+}
+
+func (b *FakeBucket) PutUnfinished(u UnfinishedUpload) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if u.FileID == "" {
+		u.FileID = fmt.Sprintf("unfin-%s-%d", u.Name, len(b.unfinished)+1)
+	}
+	if u.UploadTimestamp == 0 {
+		u.UploadTimestamp = time.Now().UnixMilli()
+	}
+	b.unfinished = append(b.unfinished, u)
 }
 
 func (b *FakeBucket) PutObject(obj FakeObject) {
@@ -522,6 +535,74 @@ func (b *FakeBucket) DeleteObject(ctx context.Context, key, fileID string) error
 		b.objects[key] = kept
 	}
 	return nil
+}
+
+func (b *FakeBucket) GetDownloadURL(ctx context.Context, key string, validSeconds int64, asAttachment bool) (DownloadURLResult, error) {
+	if err := ctx.Err(); err != nil {
+		return DownloadURLResult{}, err
+	}
+	if validSeconds < 0 {
+		return DownloadURLResult{}, errors.New("expiration duration must not be negative")
+	}
+	if validSeconds > maxDownloadAuthSeconds {
+		return DownloadURLResult{}, fmt.Errorf("expiration duration exceeds B2 maximum of 7 days (%d seconds)", maxDownloadAuthSeconds)
+	}
+	b.mu.RLock()
+	bType := b.bType
+	b.mu.RUnlock()
+
+	baseURL := fmt.Sprintf("https://f000.backblazeb2.com/file/%s/%s", b.name, key)
+	if validSeconds == 0 {
+		if bType != "allPublic" {
+			return DownloadURLResult{}, errors.New("private buckets require an expiration duration (1 second to 7 days)")
+		}
+		return DownloadURLResult{
+			URL:        baseURL,
+			ExpiresAt:  0,
+			IsSigned:   false,
+			BucketType: bType,
+		}, nil
+	}
+	q := "?Authorization=fake-token"
+	if asAttachment {
+		q += "&b2ContentDisposition=attachment"
+	}
+	return DownloadURLResult{
+		URL:        baseURL + q,
+		ExpiresAt:  time.Now().Add(time.Duration(validSeconds) * time.Second).UnixMilli(),
+		IsSigned:   true,
+		BucketType: bType,
+	}, nil
+}
+
+func (b *FakeBucket) ListUnfinished(ctx context.Context, prefix string) ([]UnfinishedUpload, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	out := make([]UnfinishedUpload, 0)
+	for _, u := range b.unfinished {
+		if prefix == "" || strings.HasPrefix(u.Name, prefix) {
+			out = append(out, u)
+		}
+	}
+	return out, nil
+}
+
+func (b *FakeBucket) CancelUnfinished(ctx context.Context, key, fileID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for i, u := range b.unfinished {
+		if u.Name == key && u.FileID == fileID {
+			b.unfinished = append(b.unfinished[:i], b.unfinished[i+1:]...)
+			return nil
+		}
+	}
+	return fmt.Errorf("unfinished upload %q (fileID %s) not found", key, fileID)
 }
 
 type fakeWriter struct {

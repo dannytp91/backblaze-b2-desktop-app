@@ -61,6 +61,20 @@ export interface CreateKeyOptions {
 }
 
 /**
+ * DownloadURLResult holds a public or signed B2 download URL.
+ */
+export interface DownloadURLResult {
+    "url": string;
+
+    /**
+     * Unix ms; 0 for non-expiring public URLs
+     */
+    "expiresAt": number;
+    "isSigned": boolean;
+    "bucketType": string;
+}
+
+/**
  * LifecycleRule configures automatic hiding, deletion, or unfinished large-file cancellation.
  */
 export interface LifecycleRule {
@@ -107,4 +121,14 @@ export interface ObjectVersion {
     "isLatest": boolean;
     "fileInfo"?: { [_ in string]?: string } | null;
     "sseMode"?: string;
+}
+
+/**
+ * UnfinishedUpload represents an in-progress or orphaned B2 large-file upload.
+ */
+export interface UnfinishedUpload {
+    "name": string;
+    "fileId": string;
+    "contentType": string;
+    "uploadTimestamp": number;
 }

@@ -7,9 +7,9 @@ import (
 )
 
 const (
-	AppVersion        = "0.2.0"
-	BlazerModulePath  = "github.com/Backblaze/blazer"
-	BackblazeConsole  = "https://secure.backblaze.com/b2_buckets.htm"
+	AppVersion       = "0.3.0"
+	BlazerModulePath = "github.com/Backblaze/blazer"
+	BackblazeConsole = "https://secure.backblaze.com/b2_buckets.htm"
 )
 
 // SDKCapabilityDTO describes how a B2 capability is handled by blazer/b2 and B2 Desktop.
@@ -91,9 +91,19 @@ func (d *DiagnosticsService) GetReport() DiagnosticsReportDTO {
 				Notes:   "Downloads to PID-tagged temp dir, watches SHA1 changes, and checks remote FileID before re-uploading.",
 			},
 			{
+				Feature: "File Versions & Server-Side Rename",
+				Status:  "supported",
+				Notes:   "Lists hidden versions via b2.ListHidden; restores/renames via Bucket.Copy (< 5 GB) or Bucket.Compose (>= 5 GB, 4 GB parts, SSE-C blocked) + version-targeted delete.",
+			},
+			{
 				Feature: "App Key CRUD, CORS & Lifecycle Rules",
-				Status:  "console",
-				Notes:   "Deferred from desktop UI; manage in Backblaze Web Console (configure lifecycle rules to auto-hide unfinished large files).",
+				Status:  "supported",
+				Notes:   "Managed in-app via Client.ListKeys/CreateKey/Key.Delete and Bucket.Update (LifecycleRules & CORSRules).",
+			},
+			{
+				Feature: "Presigned Download URLs & Unfinished Uploads",
+				Status:  "supported",
+				Notes:   "Generates signed (1s–7d via Object.AuthURL) or public (Object.URL) links and lists/cancels unfinished large-file uploads via b2.ListUnfinished + Object.Cancel.",
 			},
 		},
 	}
