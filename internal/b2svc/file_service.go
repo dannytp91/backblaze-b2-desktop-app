@@ -361,3 +361,73 @@ func (s *FileService) DeleteObject(bucket, key, fileID string) error {
 	}
 	return nil
 }
+
+// GetDownloadURL generates a signed (presigned) or public B2 download URL for key.
+// Pass validSeconds=0 for an unsigned public URL (allPublic buckets only), or 1..604800 (7 days) for a signed URL.
+func (s *FileService) GetDownloadURL(bucket, key string, validSeconds int64, asAttachment bool) (b2client.DownloadURLResult, error) {
+	bucket = strings.TrimSpace(bucket)
+	key = strings.TrimSpace(key)
+	if bucket == "" {
+		return b2client.DownloadURLResult{}, errors.New("bucket name is required")
+	}
+	if key == "" {
+		return b2client.DownloadURLResult{}, errors.New("object key is required")
+	}
+
+	ctx := context.Background()
+	_, client, err := s.auth.ActiveSession(ctx)
+	if err != nil {
+		return b2client.DownloadURLResult{}, err
+	}
+	b, err := client.Bucket(ctx, bucket)
+	if err != nil {
+		return b2client.DownloadURLResult{}, err
+	}
+	return b.GetDownloadURL(ctx, key, validSeconds, asAttachment)
+}
+
+// ListUnfinishedUploads lists in-progress or orphaned large-file uploads in bucket under optional prefix.
+func (s *FileService) ListUnfinishedUploads(bucket, prefix string) ([]b2client.UnfinishedUpload, error) {
+	bucket = strings.TrimSpace(bucket)
+	if bucket == "" {
+		return nil, errors.New("bucket name is required")
+	}
+
+	ctx := context.Background()
+	_, client, err := s.auth.ActiveSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	b, err := client.Bucket(ctx, bucket)
+	if err != nil {
+		return nil, err
+	}
+	return b.ListUnfinished(ctx, prefix)
+}
+
+// CancelUnfinishedUpload cancels an unfinished large-file upload (b2_cancel_large_file) to stop storage billing.
+func (s *FileService) CancelUnfinishedUpload(bucket, key, fileID string) error {
+	bucket = strings.TrimSpace(bucket)
+	key = strings.TrimSpace(key)
+	fileID = strings.TrimSpace(fileID)
+	if bucket == "" {
+		return errors.New("bucket name is required")
+	}
+	if key == "" {
+		return errors.New("object key is required")
+	}
+	if fileID == "" {
+		return errors.New("fileID is required to cancel an unfinished upload")
+	}
+
+	ctx := context.Background()
+	_, client, err := s.auth.ActiveSession(ctx)
+	if err != nil {
+		return err
+	}
+	b, err := client.Bucket(ctx, bucket)
+	if err != nil {
+		return err
+	}
+	return b.CancelUnfinished(ctx, key, fileID)
+}

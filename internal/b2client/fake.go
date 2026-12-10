@@ -231,7 +231,20 @@ type FakeBucket struct {
 	lifecycleRules []LifecycleRule
 	corsRules      []CORSRule
 	objects        map[string][]FakeObject
+	unfinished     []UnfinishedUpload
 	client         *FakeClient
+}
+
+func (b *FakeBucket) PutUnfinished(u UnfinishedUpload) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if u.FileID == "" {
+		u.FileID = fmt.Sprintf("unfin-%s-%d", u.Name, len(b.unfinished)+1)
+	}
+	if u.UploadTimestamp == 0 {
+		u.UploadTimestamp = time.Now().UnixMilli()
+	}
+	b.unfinished = append(b.unfinished, u)
 }
 
 func (b *FakeBucket) PutObject(obj FakeObject) {
@@ -400,6 +413,42 @@ func (b *FakeBucket) NewReader(ctx context.Context, key string) (Reader, error) 
 	return &fakeReader{ctx: ctx, r: bytes.NewReader(data)}, nil
 }
 
+func (b *FakeBucket) GetObjectSize(ctx context.Context, key string) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	b.mu.RLock()
+	versions := b.objects[key]
+	b.mu.RUnlock()
+	if len(versions) == 0 {
+		return 0, fmt.Errorf("object %q not found", key)
+	}
+	return int64(len(versions[len(versions)-1].Data)), nil
+}
+
+func (b *FakeBucket) NewRangeReader(ctx context.Context, key string, offset, length int64) (Reader, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	b.mu.RLock()
+	versions := b.objects[key]
+	b.mu.RUnlock()
+	if len(versions) == 0 {
+		return nil, fmt.Errorf("object %q not found", key)
+	}
+	full := versions[len(versions)-1].Data
+	total := int64(len(full))
+	if offset < 0 || offset >= total {
+		return &fakeReader{ctx: ctx, r: bytes.NewReader(nil)}, nil
+	}
+	end := total
+	if length >= 0 && offset+length < end {
+		end = offset + length
+	}
+	slice := append([]byte(nil), full[offset:end]...)
+	return &fakeReader{ctx: ctx, r: bytes.NewReader(slice)}, nil
+}
+
 func (b *FakeBucket) NewReaderByID(ctx context.Context, fileID string) (Reader, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -522,6 +571,74 @@ func (b *FakeBucket) DeleteObject(ctx context.Context, key, fileID string) error
 		b.objects[key] = kept
 	}
 	return nil
+}
+
+func (b *FakeBucket) GetDownloadURL(ctx context.Context, key string, validSeconds int64, asAttachment bool) (DownloadURLResult, error) {
+	if err := ctx.Err(); err != nil {
+		return DownloadURLResult{}, err
+	}
+	if validSeconds < 0 {
+		return DownloadURLResult{}, errors.New("expiration duration must not be negative")
+	}
+	if validSeconds > maxDownloadAuthSeconds {
+		return DownloadURLResult{}, fmt.Errorf("expiration duration exceeds B2 maximum of 7 days (%d seconds)", maxDownloadAuthSeconds)
+	}
+	b.mu.RLock()
+	bType := b.bType
+	b.mu.RUnlock()
+
+	baseURL := fmt.Sprintf("https://f000.backblazeb2.com/file/%s/%s", b.name, key)
+	if validSeconds == 0 {
+		if bType != "allPublic" {
+			return DownloadURLResult{}, errors.New("private buckets require an expiration duration (1 second to 7 days)")
+		}
+		return DownloadURLResult{
+			URL:        baseURL,
+			ExpiresAt:  0,
+			IsSigned:   false,
+			BucketType: bType,
+		}, nil
+	}
+	q := "?Authorization=fake-token"
+	if asAttachment {
+		q += "&b2ContentDisposition=attachment"
+	}
+	return DownloadURLResult{
+		URL:        baseURL + q,
+		ExpiresAt:  time.Now().Add(time.Duration(validSeconds) * time.Second).UnixMilli(),
+		IsSigned:   true,
+		BucketType: bType,
+	}, nil
+}
+
+func (b *FakeBucket) ListUnfinished(ctx context.Context, prefix string) ([]UnfinishedUpload, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	out := make([]UnfinishedUpload, 0)
+	for _, u := range b.unfinished {
+		if prefix == "" || strings.HasPrefix(u.Name, prefix) {
+			out = append(out, u)
+		}
+	}
+	return out, nil
+}
+
+func (b *FakeBucket) CancelUnfinished(ctx context.Context, key, fileID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for i, u := range b.unfinished {
+		if u.Name == key && u.FileID == fileID {
+			b.unfinished = append(b.unfinished[:i], b.unfinished[i+1:]...)
+			return nil
+		}
+	}
+	return fmt.Errorf("unfinished upload %q (fileID %s) not found", key, fileID)
 }
 
 type fakeWriter struct {

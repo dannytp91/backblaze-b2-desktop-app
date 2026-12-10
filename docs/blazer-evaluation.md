@@ -3,7 +3,7 @@
 *   **SDK Version:** `github.com/Backblaze/blazer v0.11.0`
 *   **Wails CLI / SDK Version:** `github.com/wailsapp/wails/v3 v3.1.0`
 *   **Go Toolchain:** `go1.26.10` (`darwin`, `linux`, `windows`)
-*   **Last Updated:** 2026-12-09 (Stage 2 Complete — Live B2 Smoke Tests Verified)
+*   **Last Updated:** 2026-12-09 (Stage 3 Complete — Versions, Control Plane, Presigned URLs & Unfinished Uploads)
 
 ## Open Question Verification
 
@@ -70,4 +70,24 @@
 *   **Pure-Go Content Extractors (Stage 2D):** `internal/tagging/extract.go` extracts plain text, DOCX (`word/document.xml`), PDF (uncompressed + FlateDecode streams, literal strings, ToUnicode CMap `beginbfchar`/`beginbfrange` hex decoding, `/Encrypt` guard), and JPEG EXIF (`Make`, `Model`, `Date`, `DateTaken`, `Description`, `Artist`) using only the Go standard library.
 *   **External Editor & Conflict Guard (Stage 2B):** `EditService` downloads objects into PID-tagged temp directories (`b2desktop-edit-pid<PID>-...`), watches local SHA1 changes, and re-lists the remote object's current `FileID` before re-uploading so concurrent remote edits surface a conflict prompt instead of silently overwriting. Orphaned temp directories from dead PIDs are cleaned up cross-platform (`proc_unix.go` / `proc_windows.go`) at startup.
 *   **Cross-Platform Packaging & CI (Stage 2C):** Wails v3.1.0 builds and packages cleanly across macOS (`.app`), Linux (`.deb`/`.rpm` via GTK4 + WebKitGTK 6.0), and Windows (NSIS installer with `CGO_ENABLED=0`) in `.github/workflows/build.yml`.
-*   **In-App SDK Diagnostics:** `DiagnosticsService` + `DiagnosticsView.vue` expose live runtime/SDK version metadata, OS keyring backend, capability workarounds, and a direct link to the Backblaze Web Console for deferred control-plane features (App Key CRUD, CORS, Lifecycle Rules).
+*   **In-App SDK Diagnostics:** `DiagnosticsService` + `DiagnosticsView.vue` expose live runtime/SDK version metadata, OS keyring backend, capability notes, and a direct link to the Backblaze Web Console.
+
+## Stage 3 Implementation Notes (3A–3C)
+
+*   **File Versions & Server-Side Rename (Stage 3A):**
+    *   `Bucket.List(ctx, b2.ListPrefix(key), b2.ListHidden())` enumerates uploaded versions and hide markers; exact-key filtering stops early once `obj.Name() > key`.
+    *   Server-side copy uses `Bucket.Copy` for objects `< 5 GB` and automatically switches to `Bucket.Compose` (`4 GB` `b2.PartFromCopy` slices with `b2.ComposeWithAttrs` to preserve `ContentType` and `Info`) for objects `>= 5 GB` (up to B2's 10 TB Compose limit). `SSE-C` objects `>= 5 GB` are explicitly rejected because B2 Compose does not support SSE-C.
+    *   Because B2 has no atomic rename, `RenameObject` performs Copy + version-targeted Delete (with transient retry and permission-denied bailout) and optional cleanup of older versions.
+*   **B2 Control Plane (Stage 3B):**
+    *   `Client.ListKeys` returns `io.EOF` alongside the final non-empty page of keys; `b2client` normalizes `io.EOF` to `next = ""` with `err = nil`.
+    *   `Client.CreateKey` returns the one-time `Key.Secret()` immediately; `Key.Delete` requires a `*b2.Key` handle (no `DeleteKeyByID` method exists in `blazer v0.11.0`), so `b2client.DeleteKey` scans `ListKeys` to locate the target key before calling `k.Delete(ctx)`.
+    *   `Bucket.Update` with `BucketAttrs{LifecycleRules: ...}` and `BucketAttrs{CORSRules: ...}` manages lifecycle and CORS rules in-app, including a 7-day unfinished-upload cleanup preset.
+*   **Presigned Download URLs & Unfinished Uploads Cleanup (Stage 3C):**
+    *   `Object.AuthURL(ctx, valid, b2cd)` generates signed download URLs for private or public buckets (enforcing B2's `1s..7d` validity window and optional `b2ContentDisposition=attachment`); `Object.URL()` returns non-expiring URLs for `allPublic` buckets.
+    *   `Bucket.List(ctx, b2.ListUnfinished(), ...)` lists orphaned or in-progress large-file uploads and `Object.Cancel(ctx)` invokes `b2_cancel_large_file` directly on the listed object handle to stop storage billing. `b2client` caches listed `*b2.Object` handles by `fileID` so canceling from the drawer avoids a second list call.
+    *   **Live B2 verification (2026-12-09):** `TestLiveB2_Stage3C_DownloadURLAndUnfinished` (`PASS`, `0.88s`) verified `b2.ListUnfinished` (`86 ms`, `count=0`) and `b2.Object.AuthURL` (`170 ms`, `valid_seconds=300`, `attachment=true`, key with spaces) returning `HTTP 200` on a live `allPrivate` bucket.
+
+## Stage 4 Implementation Notes (4A)
+
+*   **Streaming In-App Media Preview (Stage 4A):** `NewPreviewMiddleware` hooks into Wails v3 `AssetOptions.Middleware` at `GET /_preview?bucket=...&key=...&fileId=...`, streaming `b2.Bucket.DownloadFileByID`, `b2.Object.NewReader`, and `b2.Object.NewRangeReader` (HTTP `206 Partial Content` / `416` with `Accept-Ranges: bytes` for media seeking) directly over HTTP with `io.Copy`, `X-Content-Type-Options: nosniff`, `Cache-Control: private, no-store`, CSP `sandbox`, and `text/plain` downgrade for HTML.
+*   **Live B2 verification (2026-12-09):** `TestLiveB2_Stage4A_PreviewRange` (`PASS`, `2.33s`) verified `NewPreviewMiddleware` with `Range: bytes=0-63` returning `HTTP 206` (`Content-Range: bytes 0-63/12613938`, `Content-Type: image/jpeg`) against a live `allPrivate` bucket.

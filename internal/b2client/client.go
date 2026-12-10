@@ -98,6 +98,22 @@ type ListResult struct {
 	NextCursor string       `json:"nextCursor"`
 }
 
+// DownloadURLResult holds a public or signed B2 download URL.
+type DownloadURLResult struct {
+	URL        string `json:"url"`
+	ExpiresAt  int64  `json:"expiresAt"` // Unix ms; 0 for non-expiring public URLs
+	IsSigned   bool   `json:"isSigned"`
+	BucketType string `json:"bucketType"`
+}
+
+// UnfinishedUpload represents an in-progress or orphaned B2 large-file upload.
+type UnfinishedUpload struct {
+	Name            string `json:"name"`
+	FileID          string `json:"fileId"`
+	ContentType     string `json:"contentType"`
+	UploadTimestamp int64  `json:"uploadTimestamp"`
+}
+
 // Writer streams uploaded object bytes to B2.
 type Writer interface {
 	io.WriteCloser
@@ -134,9 +150,14 @@ type Bucket interface {
 	UpdateCORSRules(ctx context.Context, rules []CORSRule) error
 	ListObjects(ctx context.Context, prefix, cursor string, limit int) (ListResult, error)
 	ListVersions(ctx context.Context, key string) ([]ObjectVersion, error)
+	ListUnfinished(ctx context.Context, prefix string) ([]UnfinishedUpload, error)
+	CancelUnfinished(ctx context.Context, key, fileID string) error
+	GetDownloadURL(ctx context.Context, key string, validSeconds int64, asAttachment bool) (DownloadURLResult, error)
 	CopyObject(ctx context.Context, src ObjectVersion, destKey string) (ObjectItem, error)
 	NewWriter(ctx context.Context, key string, chunkSize, concurrentUploads int) Writer
 	NewReader(ctx context.Context, key string) (Reader, error)
+	NewRangeReader(ctx context.Context, key string, offset, length int64) (Reader, error)
+	GetObjectSize(ctx context.Context, key string) (int64, error)
 	NewReaderByID(ctx context.Context, fileID string) (Reader, error)
 	DeleteObject(ctx context.Context, key, fileID string) error
 }
@@ -237,8 +258,9 @@ func (c *blazerClient) Bucket(ctx context.Context, name string) (Bucket, error) 
 		return nil, err
 	}
 	wrapped := &blazerBucket{
-		b:     b,
-		iters: make(map[string]*cachedIterator),
+		b:          b,
+		iters:      make(map[string]*cachedIterator),
+		unfinished: make(map[string]*b2.Object),
 	}
 	c.mu.Lock()
 	c.buckets[name] = wrapped
@@ -358,9 +380,10 @@ type cachedIterator struct {
 }
 
 type blazerBucket struct {
-	b     *b2.Bucket
-	mu    sync.Mutex
-	iters map[string]*cachedIterator
+	b          *b2.Bucket
+	mu         sync.Mutex
+	iters      map[string]*cachedIterator
+	unfinished map[string]*b2.Object // fileID -> *b2.Object from ListUnfinished (avoids extra scan on Cancel)
 }
 
 func (b *blazerBucket) Name() string {
@@ -609,6 +632,18 @@ func (b *blazerBucket) NewReader(ctx context.Context, key string) (Reader, error
 	return b.b.Object(key).NewReader(ctx), nil
 }
 
+func (b *blazerBucket) NewRangeReader(ctx context.Context, key string, offset, length int64) (Reader, error) {
+	return b.b.Object(key).NewRangeReader(ctx, offset, length), nil
+}
+
+func (b *blazerBucket) GetObjectSize(ctx context.Context, key string) (int64, error) {
+	attrs, err := b.b.GetFileInfoByName(ctx, key)
+	if err != nil {
+		return 0, err
+	}
+	return attrs.Size, nil
+}
+
 func (b *blazerBucket) NewReaderByID(ctx context.Context, fileID string) (Reader, error) {
 	return b.b.DownloadFileByID(ctx, fileID)
 }
@@ -770,5 +805,133 @@ func (b *blazerBucket) DeleteObject(ctx context.Context, key, fileID string) err
 		err = b.b.Object(key).Delete(ctx)
 	}
 	slog.Info("b2.Object.Delete", "bucket", b.b.Name(), "key", key, "file_id", fileID, "duration_ms", time.Since(start).Milliseconds(), "err", err)
+	return err
+}
+
+const maxDownloadAuthSeconds int64 = 7 * 24 * 60 * 60 // B2 b2_get_download_authorization max (7 days)
+
+func (b *blazerBucket) GetDownloadURL(ctx context.Context, key string, validSeconds int64, asAttachment bool) (DownloadURLResult, error) {
+	start := time.Now()
+	bType := ""
+	if attrs, err := b.b.Attrs(ctx); err == nil && attrs != nil {
+		bType = string(attrs.Type)
+	}
+	if validSeconds < 0 {
+		return DownloadURLResult{}, errors.New("expiration duration must not be negative")
+	}
+	if validSeconds > maxDownloadAuthSeconds {
+		return DownloadURLResult{}, fmt.Errorf("expiration duration exceeds B2 maximum of 7 days (%d seconds)", maxDownloadAuthSeconds)
+	}
+	if validSeconds == 0 {
+		if bType != "allPublic" {
+			return DownloadURLResult{}, errors.New("private buckets require an expiration duration (1 second to 7 days)")
+		}
+		u := b.b.Object(key).URL()
+		slog.Info("b2.Object.URL", "bucket", b.b.Name(), "key", key, "duration_ms", time.Since(start).Milliseconds())
+		return DownloadURLResult{
+			URL:        u,
+			ExpiresAt:  0,
+			IsSigned:   false,
+			BucketType: bType,
+		}, nil
+	}
+
+	b2cd := ""
+	if asAttachment {
+		b2cd = "attachment"
+	}
+	dur := time.Duration(validSeconds) * time.Second
+	u, err := b.b.Object(key).AuthURL(ctx, dur, b2cd)
+	slog.Info("b2.Object.AuthURL", "bucket", b.b.Name(), "key", key, "valid_seconds", validSeconds, "attachment", asAttachment, "duration_ms", time.Since(start).Milliseconds(), "err", err)
+	if err != nil {
+		return DownloadURLResult{}, err
+	}
+	return DownloadURLResult{
+		URL:        u.String(),
+		ExpiresAt:  time.Now().Add(dur).UnixMilli(),
+		IsSigned:   true,
+		BucketType: bType,
+	}, nil
+}
+
+func (b *blazerBucket) ListUnfinished(ctx context.Context, prefix string) ([]UnfinishedUpload, error) {
+	start := time.Now()
+	opts := []b2.ListOption{b2.ListUnfinished()}
+	if prefix != "" {
+		opts = append(opts, b2.ListPrefix(prefix))
+	}
+	iter := b.b.List(ctx, opts...)
+	out := make([]UnfinishedUpload, 0)
+	listed := make(map[string]*b2.Object)
+	for iter.Next() {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		obj := iter.Object()
+		var contentType string
+		var ts int64
+		if attrs, err := obj.Attrs(ctx); err == nil && attrs != nil {
+			contentType = attrs.ContentType
+			ts = attrs.UploadTimestamp.UnixMilli()
+		}
+		listed[obj.ID()] = obj
+		out = append(out, UnfinishedUpload{
+			Name:            obj.Name(),
+			FileID:          obj.ID(),
+			ContentType:     contentType,
+			UploadTimestamp: ts,
+		})
+	}
+	if err := iter.Err(); err != nil {
+		slog.Info("b2.ListUnfinished", "bucket", b.b.Name(), "prefix", prefix, "duration_ms", time.Since(start).Milliseconds(), "err", err)
+		return nil, err
+	}
+	b.mu.Lock()
+	if prefix == "" {
+		b.unfinished = listed
+	} else {
+		for id, obj := range listed {
+			b.unfinished[id] = obj
+		}
+	}
+	b.mu.Unlock()
+	slog.Info("b2.ListUnfinished", "bucket", b.b.Name(), "prefix", prefix, "count", len(out), "duration_ms", time.Since(start).Milliseconds())
+	return out, nil
+}
+
+func (b *blazerBucket) CancelUnfinished(ctx context.Context, key, fileID string) error {
+	start := time.Now()
+	b.mu.Lock()
+	cached := b.unfinished[fileID]
+	b.mu.Unlock()
+
+	if cached != nil && cached.Name() == key {
+		err := cached.Cancel(ctx)
+		if err == nil {
+			b.mu.Lock()
+			delete(b.unfinished, fileID)
+			b.mu.Unlock()
+		}
+		slog.Info("b2.Object.Cancel(cached)", "bucket", b.b.Name(), "key", key, "file_id", fileID, "duration_ms", time.Since(start).Milliseconds(), "err", err)
+		return err
+	}
+
+	iter := b.b.List(ctx, b2.ListUnfinished(), b2.ListPrefix(key))
+	var err error
+	found := false
+	for iter.Next() {
+		obj := iter.Object()
+		if obj.Name() == key && obj.ID() == fileID {
+			err = obj.Cancel(ctx)
+			found = true
+			break
+		}
+	}
+	if !found && iter.Err() != nil {
+		err = iter.Err()
+	} else if !found {
+		err = fmt.Errorf("unfinished upload %q (fileID %s) not found", key, fileID)
+	}
+	slog.Info("b2.Object.Cancel", "bucket", b.b.Name(), "key", key, "file_id", fileID, "duration_ms", time.Since(start).Milliseconds(), "err", err)
 	return err
 }

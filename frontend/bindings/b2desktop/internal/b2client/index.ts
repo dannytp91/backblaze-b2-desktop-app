@@ -8,8 +8,10 @@ export type {
     CORSRule,
     Client,
     CreateKeyOptions,
+    DownloadURLResult,
     LifecycleRule,
     ListResult,
     ObjectItem,
-    ObjectVersion
+    ObjectVersion,
+    UnfinishedUpload
 } from "./models.js";
