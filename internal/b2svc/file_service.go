@@ -119,7 +119,7 @@ func (s *FileService) RestoreVersion(bucket, key, fileID string) (b2client.Objec
 	if src.Action != "upload" {
 		return b2client.ObjectItem{}, fmt.Errorf("cannot restore %s version %s", src.Action, fileID)
 	}
-	item, err := b.CopyObject(ctx, fileID, key, src.Size, src.ContentType)
+	item, err := b.CopyObject(ctx, src, key)
 	if err != nil {
 		return b2client.ObjectItem{}, err
 	}
@@ -239,7 +239,7 @@ func (s *FileService) RenameObject(bucket, oldKey, sourceFileID, newKey string, 
 		return b2client.ObjectItem{}, fmt.Errorf("cannot rename %s version %s", src.Action, sourceFileID)
 	}
 
-	copied, err := b.CopyObject(ctx, sourceFileID, newKey, src.Size, src.ContentType)
+	copied, err := b.CopyObject(ctx, src, newKey)
 	if err != nil {
 		return b2client.ObjectItem{}, fmt.Errorf("copy to %q failed (original untouched): %w", newKey, err)
 	}
@@ -251,14 +251,16 @@ func (s *FileService) RenameObject(bucket, oldKey, sourceFileID, newKey string, 
 		return copied, fmt.Errorf("copied to %q (fileID %s), but deleting original %q failed: %w", newKey, copied.FileID, oldKey, delErr)
 	}
 
-	var oldCleanupErr error
+	var failedIDs []string
+	var deleteErrs []error
 	if deleteOldVersions {
 		for _, v := range oldVersions {
 			if v.FileID == sourceFileID {
 				continue
 			}
-			if err := b.DeleteObject(ctx, oldKey, v.FileID); err != nil && oldCleanupErr == nil {
-				oldCleanupErr = err
+			if err := b.DeleteObject(ctx, oldKey, v.FileID); err != nil {
+				failedIDs = append(failedIDs, v.FileID)
+				deleteErrs = append(deleteErrs, err)
 			}
 		}
 	}
@@ -279,8 +281,9 @@ func (s *FileService) RenameObject(bucket, oldKey, sourceFileID, newKey string, 
 			}})
 		}
 	}
-	if oldCleanupErr != nil {
-		return copied, fmt.Errorf("renamed to %q, but failed deleting some older versions of %q: %w", newKey, oldKey, oldCleanupErr)
+	if len(failedIDs) > 0 {
+		return copied, fmt.Errorf("renamed to %q, but failed deleting %d older version(s) [%s] of %q: %w",
+			newKey, len(failedIDs), strings.Join(failedIDs, ", "), oldKey, errors.Join(deleteErrs...))
 	}
 	return copied, nil
 }

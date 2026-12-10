@@ -332,16 +332,19 @@ func (b *FakeBucket) ListVersions(ctx context.Context, key string) ([]ObjectVers
 	return out, nil
 }
 
-func (b *FakeBucket) CopyObject(ctx context.Context, sourceFileID, destKey string, sourceSize int64, contentType string) (ObjectItem, error) {
+func (b *FakeBucket) CopyObject(ctx context.Context, srcVer ObjectVersion, destKey string) (ObjectItem, error) {
 	if err := ctx.Err(); err != nil {
 		return ObjectItem{}, err
+	}
+	if srcVer.Size >= maxSingleCopySize && strings.EqualFold(srcVer.SSEMode, "SSE-C") {
+		return ObjectItem{}, fmt.Errorf("cannot server-side copy >= 5 GB SSE-C encrypted object %q: B2 Compose does not support SSE-C", srcVer.Name)
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	var src *FakeObject
 	for _, versions := range b.objects {
 		for i := range versions {
-			if versions[i].FileID == sourceFileID {
+			if versions[i].FileID == srcVer.FileID {
 				cp := versions[i]
 				src = &cp
 				break
@@ -352,7 +355,7 @@ func (b *FakeBucket) CopyObject(ctx context.Context, sourceFileID, destKey strin
 		}
 	}
 	if src == nil {
-		return ObjectItem{}, fmt.Errorf("source fileID %q not found", sourceFileID)
+		return ObjectItem{}, fmt.Errorf("source fileID %q not found", srcVer.FileID)
 	}
 	now := time.Now().UnixMilli()
 	newObj := FakeObject{

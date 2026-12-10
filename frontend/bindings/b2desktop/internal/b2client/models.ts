@@ -50,4 +50,6 @@ export interface ObjectVersion {
      */
     "action": string;
     "isLatest": boolean;
+    "fileInfo"?: { [_ in string]?: string } | null;
+    "sseMode"?: string;
 }

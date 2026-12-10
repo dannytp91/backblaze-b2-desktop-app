@@ -1,6 +1,10 @@
 package b2client
 
-import "testing"
+import (
+	"context"
+	"strings"
+	"testing"
+)
 
 func TestBuildComposeCopyParts(t *testing.T) {
 	// Below 5 GB should be rejected (normal Copy is used).
@@ -28,5 +32,21 @@ func TestBuildComposeCopyParts(t *testing.T) {
 	}
 	if len(parts) != 3 {
 		t.Fatalf("8 GB+1 parts=%d, want 3", len(parts))
+	}
+}
+
+func TestCopyObject_RejectsLargeSSEC(t *testing.T) {
+	fc := NewFakeClient()
+	bkt := fc.AddBucket("enc", "allPrivate")
+	bkt.PutObject(FakeObject{Name: "big.bin", FileID: "fid-big", Data: []byte("stub")})
+
+	_, err := bkt.CopyObject(context.Background(), ObjectVersion{
+		Name:    "big.bin",
+		FileID:  "fid-big",
+		Size:    maxSingleCopySize,
+		SSEMode: "SSE-C",
+	}, "big-copy.bin")
+	if err == nil || !strings.Contains(err.Error(), "SSE-C") {
+		t.Fatalf("expected SSE-C rejection for >=5GB Compose copy, got %v", err)
 	}
 }
