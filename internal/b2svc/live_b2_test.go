@@ -1,26 +1,181 @@
 package b2svc
 
 import (
+	"context"
+	"fmt"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Backblaze/blazer/b2"
 
 	"b2desktop/internal/b2client"
 	"b2desktop/internal/creds"
 	"b2desktop/internal/tagging"
 )
 
+func liveB2Env(t *testing.T, restricted bool) (keyID, appKey, bucket, prefix string) {
+	t.Helper()
+	if restricted {
+		keyID = os.Getenv("B2DESKTOP_LIVE_RESTRICTED_KEY_ID")
+		appKey = os.Getenv("B2DESKTOP_LIVE_RESTRICTED_APP_KEY")
+	}
+	if keyID == "" {
+		keyID = os.Getenv("B2DESKTOP_LIVE_KEY_ID")
+	}
+	if appKey == "" {
+		appKey = os.Getenv("B2DESKTOP_LIVE_APP_KEY")
+	}
+	bucket = os.Getenv("B2DESKTOP_LIVE_BUCKET")
+	prefix = os.Getenv("B2DESKTOP_LIVE_PREFIX")
+	if keyID == "" || appKey == "" || bucket == "" {
+		t.Skip("set B2DESKTOP_LIVE_KEY_ID, B2DESKTOP_LIVE_APP_KEY, and B2DESKTOP_LIVE_BUCKET to run live B2 smoke test")
+	}
+	return keyID, appKey, bucket, prefix
+}
+
+// TestLiveB2_OQ3_RestrictedKeyBucketAccess verifies OQ3 against a real B2 bucket:
+// Client.Bucket(ctx, default_bucket) and ListObjects succeed even when the key lacks listBuckets.
+func TestLiveB2_OQ3_RestrictedKeyBucketAccess(t *testing.T) {
+	keyID, appKey, bucket, prefix := liveB2Env(t, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	factory := b2client.NewBlazerFactory()
+	client, err := factory.NewClient(ctx, keyID, appKey)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	buckets, listErr := client.ListBuckets(ctx)
+	if listErr != nil {
+		t.Logf("ListBuckets failed as expected for restricted key: err=%v isPermissionDenied=%v",
+			listErr, b2client.IsPermissionDenied(listErr))
+	} else {
+		t.Logf("ListBuckets succeeded (key has listBuckets capability; count=%d) — set B2DESKTOP_LIVE_RESTRICTED_KEY_ID/APP_KEY to test a key without listBuckets", len(buckets))
+	}
+
+	bkt, err := client.Bucket(ctx, bucket)
+	if err != nil {
+		t.Fatalf("Client.Bucket(%q): %v", bucket, err)
+	}
+	info, err := bkt.Info(ctx)
+	if err != nil {
+		t.Fatalf("Bucket.Info(%q): %v", bucket, err)
+	}
+	res, err := bkt.ListObjects(ctx, prefix, "", 5)
+	if err != nil {
+		t.Fatalf("Bucket.ListObjects(%q, %q): %v", bucket, prefix, err)
+	}
+	t.Logf("OQ3 bucket=%q id=%q type=%q items=%d hasMore=%v",
+		info.Name, info.ID, info.Type, len(res.Items), res.NextCursor != "")
+
+	auth := NewAuthService(newMemAccountRepo(), creds.NewMemoryStore(), factory)
+	dto, err := auth.AddAccount(AddAccountRequest{
+		Label:         "LiveOQ3",
+		KeyID:         keyID,
+		AppKey:        appKey,
+		IsRestricted:  true,
+		DefaultBucket: bucket,
+	})
+	if err != nil {
+		t.Fatalf("AuthService.AddAccount(IsRestricted=true): %v", err)
+	}
+	t.Logf("AuthService restricted login OK: id=%s bucket=%q", dto.ID, dto.DefaultBucket)
+}
+
+// TestLiveB2_OQ2_LargeFileCancelCleanup verifies OQ2 against a real B2 bucket:
+// canceling a multi-part upload mid-flight triggers b2.WithCancelOnError and leaves
+// zero unfinished large-file parts behind on B2.
+func TestLiveB2_OQ2_LargeFileCancelCleanup(t *testing.T) {
+	keyID, appKey, bucket, prefix := liveB2Env(t, false)
+	const chunkSize = 5 * 1024 * 1024 // 5 MiB (B2 minimum large-file part size)
+	key := fmt.Sprintf("%sb2desktop-smoke-cancel-%d.bin", prefix, time.Now().UnixNano())
+
+	baseCtx, baseCancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer baseCancel()
+
+	factory := b2client.NewBlazerFactory()
+	client, err := factory.NewClient(baseCtx, keyID, appKey)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	bkt, err := client.Bucket(baseCtx, bucket)
+	if err != nil {
+		t.Fatalf("Bucket(%q): %v", bucket, err)
+	}
+
+	uploadCtx, cancelUpload := context.WithCancel(baseCtx)
+	var maxProgress atomic.Int64
+	var canceled atomic.Bool
+	uploadCtx = b2client.WithProgress(uploadCtx, func(done, _ int64) {
+		if done > maxProgress.Load() {
+			maxProgress.Store(done)
+		}
+		// Cancel once part 1 (5 MiB) has started transmitting so B2 has an active large file.
+		if done >= chunkSize && canceled.CompareAndSwap(false, true) {
+			cancelUpload()
+		}
+	})
+
+	w := bkt.NewWriter(uploadCtx, key, chunkSize, 1)
+	block := make([]byte, 256*1024)
+	var written int64
+	var writeErr error
+	// Write up to 15 MiB (3 parts) so blazer switches to the large-file API and flushes part 1.
+	for written < 3*chunkSize {
+		n, err := w.Write(block)
+		written += int64(n)
+		if err != nil {
+			writeErr = err
+			break
+		}
+		if written >= 2*chunkSize && canceled.CompareAndSwap(false, true) {
+			cancelUpload()
+		}
+	}
+	closeErr := w.Close()
+	t.Logf("OQ2 cancel test key=%q written=%d maxProgress=%d writeErr=%v closeErr=%v",
+		key, written, maxProgress.Load(), writeErr, closeErr)
+	if writeErr == nil && closeErr == nil {
+		// Cleanup if upload unexpectedly completed before cancel took effect.
+		_ = bkt.DeleteObject(baseCtx, key, "")
+		t.Fatal("upload completed instead of canceling")
+	}
+
+	// Verify via raw blazer client that zero unfinished large files remain for key.
+	rawClient, err := b2.NewClient(baseCtx, keyID, appKey)
+	if err != nil {
+		t.Fatalf("raw b2.NewClient: %v", err)
+	}
+	rawBucket, err := rawClient.Bucket(baseCtx, bucket)
+	if err != nil {
+		t.Fatalf("raw Bucket: %v", err)
+	}
+	iter := rawBucket.List(baseCtx, b2.ListPrefix(key), b2.ListUnfinished())
+	var unfinished int
+	for iter.Next() {
+		obj := iter.Object()
+		if obj.Name() == key {
+			unfinished++
+			_ = obj.Cancel(baseCtx)
+		}
+	}
+	if err := iter.Err(); err != nil {
+		t.Fatalf("ListUnfinished: %v", err)
+	}
+	if unfinished > 0 {
+		t.Fatalf("found %d unfinished large-file part(s) after cancel for %q", unfinished, key)
+	}
+	t.Logf("OQ2 verified: 0 unfinished large-file parts remain for %q", key)
+}
+
 // TestLiveB2_Tier3PreflightAndDeepIndex smoke-tests Tier 3 pre-flight and opt-in deep indexing
 // against a real Backblaze B2 bucket when B2DESKTOP_LIVE_KEY_ID, B2DESKTOP_LIVE_APP_KEY, and
 // B2DESKTOP_LIVE_BUCKET are set (optional B2DESKTOP_LIVE_PREFIX narrows the scan).
 func TestLiveB2_Tier3PreflightAndDeepIndex(t *testing.T) {
-	keyID := os.Getenv("B2DESKTOP_LIVE_KEY_ID")
-	appKey := os.Getenv("B2DESKTOP_LIVE_APP_KEY")
-	bucket := os.Getenv("B2DESKTOP_LIVE_BUCKET")
-	prefix := os.Getenv("B2DESKTOP_LIVE_PREFIX")
-	if keyID == "" || appKey == "" || bucket == "" {
-		t.Skip("set B2DESKTOP_LIVE_KEY_ID, B2DESKTOP_LIVE_APP_KEY, and B2DESKTOP_LIVE_BUCKET to run live B2 smoke test")
-	}
+	keyID, appKey, bucket, prefix := liveB2Env(t, false)
 
 	acctRepo := newMemAccountRepo()
 	credStore := creds.NewMemoryStore()
