@@ -107,7 +107,7 @@
     <n-modal v-model:show="renameOpen" preset="dialog" title="Rename Object">
       <n-space vertical :size="12" style="margin-top: 8px">
         <n-text depth="3" style="font-size: 13px">
-          Server-side copy + delete (files under 5 GB). Only the current version is moved; older versions of the original key remain in B2.
+          Server-side copy + delete (files ≥ 5 GB use B2 Compose automatically). By default, only the current version is moved.
         </n-text>
         <n-input
           v-model:value="renameNewKey"
@@ -115,6 +115,9 @@
           :disabled="renameSubmitting"
           @keyup.enter="submitRename"
         />
+        <n-checkbox v-model:checked="renameDeleteOldVersions" :disabled="renameSubmitting">
+          Also delete older versions of the original key
+        </n-checkbox>
         <n-alert v-if="renameError" type="error">{{ renameError }}</n-alert>
       </n-space>
       <template #action>
@@ -377,7 +380,7 @@ async function onDownloadVersion(v: ObjectVersion) {
 function confirmRestoreVersion(v: ObjectVersion) {
   dialog.info({
     title: "Restore Version",
-    content: `Restore version from ${new Date(v.uploadTimestamp).toLocaleString()} as the latest version of "${v.name}"? This uses server-side copy (files under 5 GB) and keeps existing version history.`,
+    content: `Restore version from ${new Date(v.uploadTimestamp).toLocaleString()} as the latest version of "${v.name}"? Uses server-side copy (or B2 Compose for files ≥ 5 GB) and keeps existing version history.`,
     positiveText: "Restore",
     negativeText: "Cancel",
     onPositiveClick: async () => {
@@ -414,12 +417,14 @@ function confirmDeleteVersion(v: ObjectVersion) {
 const renameOpen = ref(false);
 const renameTarget = ref<ObjectItem | null>(null);
 const renameNewKey = ref("");
+const renameDeleteOldVersions = ref(false);
 const renameSubmitting = ref(false);
 const renameError = ref("");
 
 function openRename(row: ObjectItem) {
   renameTarget.value = row;
   renameNewKey.value = row.name;
+  renameDeleteOldVersions.value = false;
   renameError.value = "";
   renameOpen.value = true;
 }
@@ -436,6 +441,7 @@ async function submitRename() {
       renameTarget.value.name,
       renameTarget.value.fileId,
       nextKey,
+      renameDeleteOldVersions.value,
     );
     message.success(`Renamed to ${nextKey}`);
     renameOpen.value = false;

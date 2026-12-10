@@ -84,7 +84,7 @@ func (s *FileService) ListVersions(bucket, key string) ([]b2client.ObjectVersion
 }
 
 // RestoreVersion promotes a historical version (fileID) to become the latest version of key
-// using server-side B2 copy (zero egress; files must be < 5 GB).
+// using server-side B2 copy (automatically switches to B2 Compose for files >= 5 GB).
 func (s *FileService) RestoreVersion(bucket, key, fileID string) (b2client.ObjectItem, error) {
 	bucket = strings.TrimSpace(bucket)
 	key = strings.TrimSpace(key)
@@ -108,7 +108,18 @@ func (s *FileService) RestoreVersion(bucket, key, fileID string) (b2client.Objec
 	if err != nil {
 		return b2client.ObjectItem{}, err
 	}
-	item, err := b.CopyObject(ctx, fileID, key)
+	versions, err := b.ListVersions(ctx, key)
+	if err != nil {
+		return b2client.ObjectItem{}, err
+	}
+	src, found := findVersion(versions, fileID)
+	if !found {
+		return b2client.ObjectItem{}, fmt.Errorf("version %s not found for %q", fileID, key)
+	}
+	if src.Action != "upload" {
+		return b2client.ObjectItem{}, fmt.Errorf("cannot restore %s version %s", src.Action, fileID)
+	}
+	item, err := b.CopyObject(ctx, fileID, key, src.Size, src.ContentType)
 	if err != nil {
 		return b2client.ObjectItem{}, err
 	}
@@ -175,8 +186,9 @@ func (s *FileService) DownloadVersion(bucket, fileID, destPath string) error {
 }
 
 // RenameObject performs a non-atomic server-side rename (Copy + Delete of sourceFileID).
-// Rejects overwriting an existing active object at newKey. Files must be < 5 GB.
-func (s *FileService) RenameObject(bucket, oldKey, sourceFileID, newKey string) (b2client.ObjectItem, error) {
+// Supports files >= 5 GB via B2 Compose. Rejects overwriting an existing active object at newKey.
+// When deleteOldVersions is true, older versions of oldKey are also deleted after the copy succeeds.
+func (s *FileService) RenameObject(bucket, oldKey, sourceFileID, newKey string, deleteOldVersions bool) (b2client.ObjectItem, error) {
 	bucket = strings.TrimSpace(bucket)
 	oldKey = strings.TrimSpace(oldKey)
 	sourceFileID = strings.TrimSpace(sourceFileID)
@@ -215,7 +227,19 @@ func (s *FileService) RenameObject(bucket, oldKey, sourceFileID, newKey string) 
 		return b2client.ObjectItem{}, fmt.Errorf("destination %q already exists", newKey)
 	}
 
-	copied, err := b.CopyObject(ctx, sourceFileID, newKey)
+	oldVersions, err := b.ListVersions(ctx, oldKey)
+	if err != nil {
+		return b2client.ObjectItem{}, fmt.Errorf("list source versions %q: %w", oldKey, err)
+	}
+	src, found := findVersion(oldVersions, sourceFileID)
+	if !found {
+		return b2client.ObjectItem{}, fmt.Errorf("source version %s not found for %q", sourceFileID, oldKey)
+	}
+	if src.Action != "upload" {
+		return b2client.ObjectItem{}, fmt.Errorf("cannot rename %s version %s", src.Action, sourceFileID)
+	}
+
+	copied, err := b.CopyObject(ctx, sourceFileID, newKey, src.Size, src.ContentType)
 	if err != nil {
 		return b2client.ObjectItem{}, fmt.Errorf("copy to %q failed (original untouched): %w", newKey, err)
 	}
@@ -227,11 +251,47 @@ func (s *FileService) RenameObject(bucket, oldKey, sourceFileID, newKey string) 
 		return copied, fmt.Errorf("copied to %q (fileID %s), but deleting original %q failed: %w", newKey, copied.FileID, oldKey, delErr)
 	}
 
+	var oldCleanupErr error
+	if deleteOldVersions {
+		for _, v := range oldVersions {
+			if v.FileID == sourceFileID {
+				continue
+			}
+			if err := b.DeleteObject(ctx, oldKey, v.FileID); err != nil && oldCleanupErr == nil {
+				oldCleanupErr = err
+			}
+		}
+	}
+
 	if s.indexer != nil {
-		s.indexer.RemoveIndexedFile(ctx, acct.ID, bucket, oldKey)
 		s.indexer.IndexListedItems(ctx, acct.ID, bucket, []b2client.ObjectItem{copied})
+		remaining, listErr := b.ListVersions(ctx, oldKey)
+		if listErr != nil || len(remaining) == 0 || remaining[0].Action != "upload" {
+			s.indexer.RemoveIndexedFile(ctx, acct.ID, bucket, oldKey)
+		} else {
+			latest := remaining[0]
+			s.indexer.IndexListedItems(ctx, acct.ID, bucket, []b2client.ObjectItem{{
+				Name:            latest.Name,
+				FileID:          latest.FileID,
+				ContentType:     latest.ContentType,
+				Size:            latest.Size,
+				UploadTimestamp: latest.UploadTimestamp,
+			}})
+		}
+	}
+	if oldCleanupErr != nil {
+		return copied, fmt.Errorf("renamed to %q, but failed deleting some older versions of %q: %w", newKey, oldKey, oldCleanupErr)
 	}
 	return copied, nil
+}
+
+func findVersion(versions []b2client.ObjectVersion, fileID string) (b2client.ObjectVersion, bool) {
+	for _, v := range versions {
+		if v.FileID == fileID {
+			return v, true
+		}
+	}
+	return b2client.ObjectVersion{}, false
 }
 
 // DeleteObject deletes the specific listed object version (fileID) in bucket.

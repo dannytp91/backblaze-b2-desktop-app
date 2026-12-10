@@ -81,7 +81,7 @@ type Bucket interface {
 	UpdateType(ctx context.Context, bucketType string) error
 	ListObjects(ctx context.Context, prefix, cursor string, limit int) (ListResult, error)
 	ListVersions(ctx context.Context, key string) ([]ObjectVersion, error)
-	CopyObject(ctx context.Context, sourceFileID, destKey string) (ObjectItem, error)
+	CopyObject(ctx context.Context, sourceFileID, destKey string, sourceSize int64, contentType string) (ObjectItem, error)
 	NewWriter(ctx context.Context, key string, chunkSize, concurrentUploads int) Writer
 	NewReader(ctx context.Context, key string) (Reader, error)
 	NewReaderByID(ctx context.Context, fileID string) (Reader, error)
@@ -454,18 +454,64 @@ func objectStateToAction(state b2.ObjectState) string {
 	}
 }
 
-func (b *blazerBucket) CopyObject(ctx context.Context, sourceFileID, destKey string) (ObjectItem, error) {
+const (
+	maxSingleCopySize   int64 = 5_000_000_000      // B2 b2_copy_file limit (5 GB)
+	composeCopyPartSize int64 = 4_000_000_000      // 4 GB per server-side copied part
+	maxComposeTotalSize int64 = 10_000_000_000_000 // B2 Compose limit (10 TB)
+)
+
+func buildComposeCopyParts(sourceFileID string, totalSize, partSize int64) ([]b2.ComposePart, error) {
+	if totalSize < maxSingleCopySize {
+		return nil, fmt.Errorf("compose copy only needed for files >= %d bytes (got %d)", maxSingleCopySize, totalSize)
+	}
+	if totalSize > maxComposeTotalSize {
+		return nil, fmt.Errorf("file size %d exceeds B2 Compose 10 TB limit", totalSize)
+	}
+	if partSize < 5_000_000 || partSize > maxSingleCopySize {
+		return nil, fmt.Errorf("invalid compose part size %d", partSize)
+	}
+	var parts []b2.ComposePart
+	for offset := int64(0); offset < totalSize; offset += partSize {
+		end := offset + partSize - 1
+		if end >= totalSize {
+			end = totalSize - 1
+		}
+		parts = append(parts, b2.PartFromCopy(sourceFileID, fmt.Sprintf("bytes=%d-%d", offset, end)))
+	}
+	return parts, nil
+}
+
+func (b *blazerBucket) CopyObject(ctx context.Context, sourceFileID, destKey string, sourceSize int64, contentType string) (ObjectItem, error) {
 	start := time.Now()
-	obj, err := b.b.Copy(ctx, sourceFileID, destKey)
-	slog.Info("b2.Bucket.Copy", "bucket", b.b.Name(), "source_file_id", sourceFileID, "dest", destKey, "duration_ms", time.Since(start).Milliseconds(), "err", err)
+	var (
+		obj *b2.Object
+		err error
+	)
+	if sourceSize >= maxSingleCopySize {
+		parts, partErr := buildComposeCopyParts(sourceFileID, sourceSize, composeCopyPartSize)
+		if partErr != nil {
+			return ObjectItem{}, partErr
+		}
+		var opts []b2.ComposeOption
+		if contentType != "" {
+			opts = append(opts, b2.ComposeWithAttrs(&b2.Attrs{ContentType: contentType}))
+		}
+		obj, err = b.b.Compose(ctx, destKey, parts, opts...)
+		slog.Info("b2.Bucket.Compose(copy)", "bucket", b.b.Name(), "source_file_id", sourceFileID, "dest", destKey, "parts", len(parts), "duration_ms", time.Since(start).Milliseconds(), "err", err)
+	} else {
+		obj, err = b.b.Copy(ctx, sourceFileID, destKey)
+		slog.Info("b2.Bucket.Copy", "bucket", b.b.Name(), "source_file_id", sourceFileID, "dest", destKey, "duration_ms", time.Since(start).Milliseconds(), "err", err)
+	}
 	if err != nil {
 		return ObjectItem{}, err
 	}
 	attrs, err := obj.Attrs(ctx)
 	if err != nil {
 		return ObjectItem{
-			Name:   obj.Name(),
-			FileID: obj.ID(),
+			Name:        obj.Name(),
+			FileID:      obj.ID(),
+			ContentType: contentType,
+			Size:        sourceSize,
 		}, nil
 	}
 	return ObjectItem{

@@ -193,21 +193,21 @@ func TestFileService_RenameObject(t *testing.T) {
 	svc := NewFileService(auth)
 
 	// Reject same name, invalid slashes, and overwriting existing active object.
-	if _, err := svc.RenameObject("docs", "draft.txt", "v1", "draft.txt"); err == nil {
+	if _, err := svc.RenameObject("docs", "draft.txt", "v1", "draft.txt", false); err == nil {
 		t.Fatal("expected error renaming to same key")
 	}
-	if _, err := svc.RenameObject("docs", "draft.txt", "v1", "/bad.txt"); err == nil {
+	if _, err := svc.RenameObject("docs", "draft.txt", "v1", "/bad.txt", false); err == nil {
 		t.Fatal("expected error for leading slash")
 	}
-	if _, err := svc.RenameObject("docs", "draft.txt", "v1", "folder/"); err == nil {
+	if _, err := svc.RenameObject("docs", "draft.txt", "v1", "folder/", false); err == nil {
 		t.Fatal("expected error for trailing slash")
 	}
-	if _, err := svc.RenameObject("docs", "draft.txt", "v1", "existing.txt"); err == nil {
+	if _, err := svc.RenameObject("docs", "draft.txt", "v1", "existing.txt", false); err == nil {
 		t.Fatal("expected error overwriting existing destination")
 	}
 
 	// Valid rename copies to new key and removes original version.
-	renamed, err := svc.RenameObject("docs", "draft.txt", "v1", "archive/final.txt")
+	renamed, err := svc.RenameObject("docs", "draft.txt", "v1", "archive/final.txt", false)
 	if err != nil {
 		t.Fatalf("RenameObject: %v", err)
 	}
@@ -229,5 +229,19 @@ func TestFileService_RenameObject(t *testing.T) {
 	}
 	if len(newVersions) != 1 || newVersions[0].FileID != renamed.FileID {
 		t.Fatalf("expected renamed version at destination, got %+v", newVersions)
+	}
+
+	// Rename with deleteOldVersions=true removes older versions of the original key too.
+	bkt.PutObject(b2client.FakeObject{Name: "multi.txt", FileID: "m1", ContentType: "text/plain", Data: []byte("old")})
+	bkt.PutObject(b2client.FakeObject{Name: "multi.txt", FileID: "m2", ContentType: "text/plain", Data: []byte("new")})
+	if _, err := svc.RenameObject("docs", "multi.txt", "m2", "multi-moved.txt", true); err != nil {
+		t.Fatalf("RenameObject(deleteOldVersions=true): %v", err)
+	}
+	rem, err := svc.ListVersions("docs", "multi.txt")
+	if err != nil {
+		t.Fatalf("ListVersions multi.txt: %v", err)
+	}
+	if len(rem) != 0 {
+		t.Fatalf("expected all old versions deleted, got %+v", rem)
 	}
 }

@@ -332,7 +332,7 @@ func (b *FakeBucket) ListVersions(ctx context.Context, key string) ([]ObjectVers
 	return out, nil
 }
 
-func (b *FakeBucket) CopyObject(ctx context.Context, sourceFileID, destKey string) (ObjectItem, error) {
+func (b *FakeBucket) CopyObject(ctx context.Context, sourceFileID, destKey string, sourceSize int64, contentType string) (ObjectItem, error) {
 	if err := ctx.Err(); err != nil {
 		return ObjectItem{}, err
 	}

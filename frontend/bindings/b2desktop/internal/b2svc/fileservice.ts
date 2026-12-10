@@ -48,15 +48,16 @@ export function ListVersions(bucket: string, key: string): $CancellablePromise<b
 
 /**
  * RenameObject performs a non-atomic server-side rename (Copy + Delete of sourceFileID).
- * Rejects overwriting an existing active object at newKey. Files must be < 5 GB.
+ * Supports files >= 5 GB via B2 Compose. Rejects overwriting an existing active object at newKey.
+ * When deleteOldVersions is true, older versions of oldKey are also deleted after the copy succeeds.
  */
-export function RenameObject(bucket: string, oldKey: string, sourceFileID: string, newKey: string): $CancellablePromise<b2client$0.ObjectItem> {
-    return $Call.ByID(3931334610, bucket, oldKey, sourceFileID, newKey);
+export function RenameObject(bucket: string, oldKey: string, sourceFileID: string, newKey: string, deleteOldVersions: boolean): $CancellablePromise<b2client$0.ObjectItem> {
+    return $Call.ByID(3931334610, bucket, oldKey, sourceFileID, newKey, deleteOldVersions);
 }
 
 /**
  * RestoreVersion promotes a historical version (fileID) to become the latest version of key
- * using server-side B2 copy (zero egress; files must be < 5 GB).
+ * using server-side B2 copy (automatically switches to B2 Compose for files >= 5 GB).
  */
 export function RestoreVersion(bucket: string, key: string, fileID: string): $CancellablePromise<b2client$0.ObjectItem> {
     return $Call.ByID(2720621969, bucket, key, fileID);
