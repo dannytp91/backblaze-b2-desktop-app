@@ -34,6 +34,19 @@ type ObjectItem struct {
 	IsFolder        bool   `json:"isFolder"`
 }
 
+// ObjectVersion represents a single historical or active version (including hide markers) of a key.
+type ObjectVersion struct {
+	Name            string            `json:"name"`
+	FileID          string            `json:"fileId"`
+	ContentType     string            `json:"contentType"`
+	Size            int64             `json:"size"`
+	UploadTimestamp int64             `json:"uploadTimestamp"`
+	Action          string            `json:"action"` // "upload", "hide", "start", "unknown"
+	IsLatest        bool              `json:"isLatest"`
+	FileInfo        map[string]string `json:"fileInfo,omitempty"`
+	SSEMode         string            `json:"sseMode,omitempty"`
+}
+
 // ListResult holds one page of prefix listing results.
 type ListResult struct {
 	Items      []ObjectItem `json:"items"`
@@ -62,15 +75,18 @@ type Client interface {
 	CreateBucket(ctx context.Context, name, bucketType string) (BucketInfo, error)
 }
 
-// Bucket is the narrow Stage 1 B2 bucket interface.
+// Bucket is the narrow B2 bucket interface.
 type Bucket interface {
 	Name() string
 	Info(ctx context.Context) (BucketInfo, error)
 	Delete(ctx context.Context) error
 	UpdateType(ctx context.Context, bucketType string) error
 	ListObjects(ctx context.Context, prefix, cursor string, limit int) (ListResult, error)
+	ListVersions(ctx context.Context, key string) ([]ObjectVersion, error)
+	CopyObject(ctx context.Context, src ObjectVersion, destKey string) (ObjectItem, error)
 	NewWriter(ctx context.Context, key string, chunkSize, concurrentUploads int) Writer
 	NewReader(ctx context.Context, key string) (Reader, error)
+	NewReaderByID(ctx context.Context, fileID string) (Reader, error)
 	DeleteObject(ctx context.Context, key, fileID string) error
 }
 
@@ -383,6 +399,143 @@ func (b *blazerBucket) NewWriter(ctx context.Context, key string, chunkSize, con
 
 func (b *blazerBucket) NewReader(ctx context.Context, key string) (Reader, error) {
 	return b.b.Object(key).NewReader(ctx), nil
+}
+
+func (b *blazerBucket) NewReaderByID(ctx context.Context, fileID string) (Reader, error) {
+	return b.b.DownloadFileByID(ctx, fileID)
+}
+
+func (b *blazerBucket) ListVersions(ctx context.Context, key string) ([]ObjectVersion, error) {
+	start := time.Now()
+	iter := b.b.List(ctx, b2.ListPrefix(key), b2.ListHidden())
+	var versions []ObjectVersion
+	for iter.Next() {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		obj := iter.Object()
+		if obj.Name() > key {
+			break
+		}
+		if obj.Name() != key {
+			continue
+		}
+		attrs, err := obj.Attrs(ctx)
+		if err != nil {
+			slog.Info("b2.ListVersions", "bucket", b.b.Name(), "key", key, "duration_ms", time.Since(start).Milliseconds(), "err", err)
+			return nil, err
+		}
+		sseMode := ""
+		if attrs.ServerSideEncryption != nil {
+			sseMode = attrs.ServerSideEncryption.Mode
+		}
+		versions = append(versions, ObjectVersion{
+			Name:            obj.Name(),
+			FileID:          obj.ID(),
+			ContentType:     attrs.ContentType,
+			Size:            attrs.Size,
+			UploadTimestamp: attrs.UploadTimestamp.UnixMilli(),
+			Action:          objectStateToAction(attrs.Status),
+			IsLatest:        len(versions) == 0,
+			FileInfo:        attrs.Info,
+			SSEMode:         sseMode,
+		})
+	}
+	if err := iter.Err(); err != nil {
+		slog.Info("b2.ListVersions", "bucket", b.b.Name(), "key", key, "duration_ms", time.Since(start).Milliseconds(), "err", err)
+		return nil, err
+	}
+	slog.Info("b2.ListVersions", "bucket", b.b.Name(), "key", key, "count", len(versions), "duration_ms", time.Since(start).Milliseconds())
+	return versions, nil
+}
+
+func objectStateToAction(state b2.ObjectState) string {
+	switch state {
+	case b2.Uploaded:
+		return "upload"
+	case b2.Hider:
+		return "hide"
+	case b2.Started:
+		return "start"
+	default:
+		return "unknown"
+	}
+}
+
+const (
+	maxSingleCopySize   int64 = 5_000_000_000      // B2 b2_copy_file limit (5 GB)
+	composeCopyPartSize int64 = 4_000_000_000      // 4 GB per server-side copied part
+	maxComposeTotalSize int64 = 10_000_000_000_000 // B2 Compose limit (10 TB)
+)
+
+func buildComposeCopyParts(sourceFileID string, totalSize, partSize int64) ([]b2.ComposePart, error) {
+	if totalSize < maxSingleCopySize {
+		return nil, fmt.Errorf("compose copy only needed for files >= %d bytes (got %d)", maxSingleCopySize, totalSize)
+	}
+	if totalSize > maxComposeTotalSize {
+		return nil, fmt.Errorf("file size %d exceeds B2 Compose 10 TB limit", totalSize)
+	}
+	if partSize < 5_000_000 || partSize > maxSingleCopySize {
+		return nil, fmt.Errorf("invalid compose part size %d", partSize)
+	}
+	var parts []b2.ComposePart
+	for offset := int64(0); offset < totalSize; offset += partSize {
+		end := offset + partSize - 1
+		if end >= totalSize {
+			end = totalSize - 1
+		}
+		parts = append(parts, b2.PartFromCopy(sourceFileID, fmt.Sprintf("bytes=%d-%d", offset, end)))
+	}
+	return parts, nil
+}
+
+func (b *blazerBucket) CopyObject(ctx context.Context, src ObjectVersion, destKey string) (ObjectItem, error) {
+	start := time.Now()
+	var (
+		obj *b2.Object
+		err error
+	)
+	if src.Size >= maxSingleCopySize {
+		if strings.EqualFold(src.SSEMode, "SSE-C") {
+			return ObjectItem{}, fmt.Errorf("cannot server-side copy >= 5 GB SSE-C encrypted object %q: B2 Compose does not support SSE-C", src.Name)
+		}
+		parts, partErr := buildComposeCopyParts(src.FileID, src.Size, composeCopyPartSize)
+		if partErr != nil {
+			return ObjectItem{}, partErr
+		}
+		var opts []b2.ComposeOption
+		if src.ContentType != "" || len(src.FileInfo) > 0 {
+			opts = append(opts, b2.ComposeWithAttrs(&b2.Attrs{
+				ContentType: src.ContentType,
+				Info:        src.FileInfo,
+			}))
+		}
+		obj, err = b.b.Compose(ctx, destKey, parts, opts...)
+		slog.Info("b2.Bucket.Compose(copy)", "bucket", b.b.Name(), "source_file_id", src.FileID, "dest", destKey, "parts", len(parts), "duration_ms", time.Since(start).Milliseconds(), "err", err)
+	} else {
+		obj, err = b.b.Copy(ctx, src.FileID, destKey)
+		slog.Info("b2.Bucket.Copy", "bucket", b.b.Name(), "source_file_id", src.FileID, "dest", destKey, "duration_ms", time.Since(start).Milliseconds(), "err", err)
+	}
+	if err != nil {
+		return ObjectItem{}, err
+	}
+	attrs, err := obj.Attrs(ctx)
+	if err != nil {
+		return ObjectItem{
+			Name:        obj.Name(),
+			FileID:      obj.ID(),
+			ContentType: src.ContentType,
+			Size:        src.Size,
+		}, nil
+	}
+	return ObjectItem{
+		Name:            obj.Name(),
+		FileID:          obj.ID(),
+		ContentType:     attrs.ContentType,
+		Size:            attrs.Size,
+		UploadTimestamp: attrs.UploadTimestamp.UnixMilli(),
+		IsFolder:        false,
+	}, nil
 }
 
 func (b *blazerBucket) DeleteObject(ctx context.Context, key, fileID string) error {

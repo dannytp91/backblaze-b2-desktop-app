@@ -75,16 +75,84 @@
         Load More
       </n-button>
     </n-space>
+
+    <!-- File Versions Drawer -->
+    <n-drawer v-model:show="versionsOpen" :width="680" placement="right">
+      <n-drawer-content :title="versionsTarget ? `Versions — ${baseName(versionsTarget.name)}` : 'File Versions'" closable>
+        <n-space vertical :size="12">
+          <n-space align="center" justify="space-between">
+            <n-text depth="3" style="font-size: 12px; word-break: break-all">
+              {{ versionsTarget?.name }}
+            </n-text>
+            <n-button size="small" :loading="versionsLoading" @click="loadVersions">
+              Refresh
+            </n-button>
+          </n-space>
+
+          <n-alert v-if="versionsError" type="error">{{ versionsError }}</n-alert>
+
+          <n-data-table
+            :columns="versionColumns"
+            :data="versionsList"
+            :loading="versionsLoading"
+            :row-key="(row: ObjectVersion) => row.fileId"
+            :bordered="true"
+            size="small"
+          />
+        </n-space>
+      </n-drawer-content>
+    </n-drawer>
+
+    <!-- Rename Object Modal -->
+    <n-modal v-model:show="renameOpen" preset="dialog" title="Rename Object">
+      <n-space vertical :size="12" style="margin-top: 8px">
+        <n-text depth="3" style="font-size: 13px">
+          Server-side copy + delete (files ≥ 5 GB use B2 Compose automatically). By default, only the current version is moved.
+        </n-text>
+        <n-input
+          v-model:value="renameNewKey"
+          placeholder="New object key (e.g. folder/file.pdf)"
+          :disabled="renameSubmitting"
+          @keyup.enter="submitRename"
+        />
+        <n-checkbox v-model:checked="renameDeleteOldVersions" :disabled="renameSubmitting">
+          Also delete older versions of the original key
+        </n-checkbox>
+        <n-alert v-if="renameError" type="error">{{ renameError }}</n-alert>
+      </n-space>
+      <template #action>
+        <n-space>
+          <n-button :disabled="renameSubmitting" @click="renameOpen = false">Cancel</n-button>
+          <n-button
+            type="primary"
+            :loading="renameSubmitting"
+            :disabled="!renameNewKey.trim() || renameNewKey.trim() === renameTarget?.name"
+            @click="submitRename"
+          >
+            Rename
+          </n-button>
+        </n-space>
+      </template>
+    </n-modal>
   </n-space>
 </template>
 
 <script setup lang="ts">
-import { computed, h, onMounted, watch } from "vue";
+import { computed, h, onMounted, ref, watch, type VNodeChild } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { NButton, NSpace, useDialog, useMessage, type DataTableColumns } from "naive-ui";
+import {
+  NButton,
+  NDropdown,
+  NSpace,
+  NTag,
+  useDialog,
+  useMessage,
+  type DataTableColumns,
+  type DropdownOption,
+} from "naive-ui";
 import * as FileService from "../../bindings/b2desktop/internal/b2svc/fileservice";
 import * as TransferService from "../../bindings/b2desktop/internal/b2svc/transferservice";
-import type { ObjectItem } from "../../bindings/b2desktop/internal/b2client/models";
+import type { ObjectItem, ObjectVersion } from "../../bindings/b2desktop/internal/b2client/models";
 import { useBrowserStore } from "../stores/browser";
 import { useTransfersStore } from "../stores/transfers";
 import { useEditsStore } from "../stores/edits";
@@ -167,6 +235,12 @@ const columns: DataTableColumns<ObjectItem> = [
     width: 240,
     render(row) {
       if (row.isFolder) return "—";
+      const menuOptions: DropdownOption[] = [
+        { label: "File Versions", key: "versions" },
+        { label: "Rename", key: "rename" },
+        { type: "divider", key: "d1" },
+        { label: "Delete", key: "delete" },
+      ];
       return h(NSpace, { size: "small" }, {
         default: () => [
           h(
@@ -180,15 +254,216 @@ const columns: DataTableColumns<ObjectItem> = [
             { default: () => "Download" },
           ),
           h(
-            NButton,
-            { size: "small", type: "error", quaternary: true, onClick: () => confirmDelete(row) },
-            { default: () => "Delete" },
+            NDropdown,
+            {
+              trigger: "click",
+              options: menuOptions,
+              onSelect: (key: string) => onRowAction(key, row),
+            },
+            {
+              default: () =>
+                h(
+                  NButton,
+                  { size: "small", quaternary: true },
+                  { default: () => "More ▾" },
+                ),
+            },
           ),
         ],
       });
     },
   },
 ];
+
+// --- File Versions drawer state & actions ---
+const versionsOpen = ref(false);
+const versionsTarget = ref<ObjectItem | null>(null);
+const versionsList = ref<ObjectVersion[]>([]);
+const versionsLoading = ref(false);
+const versionsError = ref("");
+
+function versionTag(v: ObjectVersion): { label: string; type: "success" | "default" | "warning" | "info" } {
+  if (v.action === "hide") return { label: "Hide Marker", type: "warning" };
+  if (v.action === "start") return { label: "Unfinished", type: "info" };
+  return v.isLatest ? { label: "Latest", type: "success" } : { label: "Previous", type: "default" };
+}
+
+const versionColumns: DataTableColumns<ObjectVersion> = [
+  {
+    title: "State",
+    key: "action",
+    width: 110,
+    render(v) {
+      const tag = versionTag(v);
+      return h(NTag, { size: "small", type: tag.type, bordered: false }, { default: () => tag.label });
+    },
+  },
+  {
+    title: "Size",
+    key: "size",
+    width: 90,
+    render: (v) => (v.action === "hide" ? "—" : formatBytes(v.size)),
+  },
+  {
+    title: "Uploaded",
+    key: "uploadTimestamp",
+    width: 170,
+    render: (v) => (v.uploadTimestamp ? new Date(v.uploadTimestamp).toLocaleString() : "—"),
+  },
+  {
+    title: "Actions",
+    key: "actions",
+    width: 220,
+    render(v) {
+      const buttons: VNodeChild[] = [];
+      if (v.action === "upload") {
+        buttons.push(
+          h(
+            NButton,
+            { size: "tiny", secondary: true, onClick: () => onDownloadVersion(v) },
+            { default: () => "Download" },
+          ),
+        );
+        if (!v.isLatest) {
+          buttons.push(
+            h(
+              NButton,
+              { size: "tiny", type: "primary", secondary: true, onClick: () => confirmRestoreVersion(v) },
+              { default: () => "Restore" },
+            ),
+          );
+        }
+      }
+      buttons.push(
+        h(
+          NButton,
+          { size: "tiny", type: "error", quaternary: true, onClick: () => confirmDeleteVersion(v) },
+          { default: () => "Delete" },
+        ),
+      );
+      return h(NSpace, { size: "small" }, { default: () => buttons });
+    },
+  },
+];
+
+async function openVersions(row: ObjectItem) {
+  versionsTarget.value = row;
+  versionsOpen.value = true;
+  await loadVersions();
+}
+
+async function loadVersions() {
+  if (!versionsTarget.value) return;
+  versionsLoading.value = true;
+  versionsError.value = "";
+  try {
+    const list = await FileService.ListVersions(bucketName.value, versionsTarget.value.name);
+    versionsList.value = list ?? [];
+  } catch (err) {
+    versionsError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    versionsLoading.value = false;
+  }
+}
+
+async function onDownloadVersion(v: ObjectVersion) {
+  try {
+    const destPath = await TransferService.PickDownloadPath(baseName(v.name));
+    if (!destPath) return;
+    await FileService.DownloadVersion(bucketName.value, v.fileId, destPath);
+    message.success(`Downloaded version ${v.fileId.slice(-8)} to ${destPath}`);
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : String(err));
+  }
+}
+
+function confirmRestoreVersion(v: ObjectVersion) {
+  dialog.info({
+    title: "Restore Version",
+    content: `Restore version from ${new Date(v.uploadTimestamp).toLocaleString()} as the latest version of "${v.name}"? Uses server-side copy (or B2 Compose for files ≥ 5 GB) and keeps existing version history.`,
+    positiveText: "Restore",
+    negativeText: "Cancel",
+    onPositiveClick: async () => {
+      try {
+        await FileService.RestoreVersion(bucketName.value, v.name, v.fileId);
+        message.success(`Restored ${baseName(v.name)}`);
+        await Promise.all([loadVersions(), reload()]);
+      } catch (err) {
+        message.error(err instanceof Error ? err.message : String(err));
+      }
+    },
+  });
+}
+
+function confirmDeleteVersion(v: ObjectVersion) {
+  dialog.warning({
+    title: "Delete Version",
+    content: `Permanently delete version ${v.fileId} of "${v.name}"?`,
+    positiveText: "Delete",
+    negativeText: "Cancel",
+    onPositiveClick: async () => {
+      try {
+        await FileService.DeleteObject(bucketName.value, v.name, v.fileId);
+        message.success("Version deleted");
+        await Promise.all([loadVersions(), reload()]);
+      } catch (err) {
+        message.error(err instanceof Error ? err.message : String(err));
+      }
+    },
+  });
+}
+
+// --- Rename Object modal state & actions ---
+const renameOpen = ref(false);
+const renameTarget = ref<ObjectItem | null>(null);
+const renameNewKey = ref("");
+const renameDeleteOldVersions = ref(false);
+const renameSubmitting = ref(false);
+const renameError = ref("");
+
+function openRename(row: ObjectItem) {
+  renameTarget.value = row;
+  renameNewKey.value = row.name;
+  renameDeleteOldVersions.value = false;
+  renameError.value = "";
+  renameOpen.value = true;
+}
+
+async function submitRename() {
+  if (!renameTarget.value) return;
+  const nextKey = renameNewKey.value.trim();
+  if (!nextKey || nextKey === renameTarget.value.name) return;
+  renameSubmitting.value = true;
+  renameError.value = "";
+  try {
+    await FileService.RenameObject(
+      bucketName.value,
+      renameTarget.value.name,
+      renameTarget.value.fileId,
+      nextKey,
+      renameDeleteOldVersions.value,
+    );
+    message.success(`Renamed to ${nextKey}`);
+    renameOpen.value = false;
+    await reload();
+  } catch (err) {
+    renameError.value = err instanceof Error ? err.message : String(err);
+    // Refresh in case the copy succeeded before a partial delete failure.
+    void reload();
+  } finally {
+    renameSubmitting.value = false;
+  }
+}
+
+function onRowAction(action: string, row: ObjectItem) {
+  if (action === "versions") {
+    void openVersions(row);
+  } else if (action === "rename") {
+    openRename(row);
+  } else if (action === "delete") {
+    confirmDelete(row);
+  }
+}
 
 function baseName(path: string): string {
   const normalized = path.replace(/\\/g, "/");

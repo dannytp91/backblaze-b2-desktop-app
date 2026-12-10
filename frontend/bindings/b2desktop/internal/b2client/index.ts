@@ -5,5 +5,6 @@ export type {
     BucketInfo,
     Client,
     ListResult,
-    ObjectItem
+    ObjectItem,
+    ObjectVersion
 } from "./models.js";

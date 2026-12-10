@@ -53,6 +53,7 @@ type FakeObject struct {
 	FileID          string
 	ContentType     string
 	UploadTimestamp int64
+	Action          string // defaults to "upload"
 	Data            []byte
 }
 
@@ -284,6 +285,96 @@ func (b *FakeBucket) NewReader(ctx context.Context, key string) (Reader, error) 
 	}
 	data := append([]byte(nil), versions[len(versions)-1].Data...)
 	return &fakeReader{ctx: ctx, r: bytes.NewReader(data)}, nil
+}
+
+func (b *FakeBucket) NewReaderByID(ctx context.Context, fileID string) (Reader, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	for _, versions := range b.objects {
+		for _, v := range versions {
+			if v.FileID == fileID {
+				data := append([]byte(nil), v.Data...)
+				return &fakeReader{ctx: ctx, r: bytes.NewReader(data)}, nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("fileID %q not found", fileID)
+}
+
+func (b *FakeBucket) ListVersions(ctx context.Context, key string) ([]ObjectVersion, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	b.mu.RLock()
+	versions := b.objects[key]
+	b.mu.RUnlock()
+
+	out := make([]ObjectVersion, 0, len(versions))
+	for i := len(versions) - 1; i >= 0; i-- {
+		v := versions[i]
+		action := v.Action
+		if action == "" {
+			action = "upload"
+		}
+		out = append(out, ObjectVersion{
+			Name:            v.Name,
+			FileID:          v.FileID,
+			ContentType:     v.ContentType,
+			Size:            int64(len(v.Data)),
+			UploadTimestamp: v.UploadTimestamp,
+			Action:          action,
+			IsLatest:        i == len(versions)-1,
+		})
+	}
+	return out, nil
+}
+
+func (b *FakeBucket) CopyObject(ctx context.Context, srcVer ObjectVersion, destKey string) (ObjectItem, error) {
+	if err := ctx.Err(); err != nil {
+		return ObjectItem{}, err
+	}
+	if srcVer.Size >= maxSingleCopySize && strings.EqualFold(srcVer.SSEMode, "SSE-C") {
+		return ObjectItem{}, fmt.Errorf("cannot server-side copy >= 5 GB SSE-C encrypted object %q: B2 Compose does not support SSE-C", srcVer.Name)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var src *FakeObject
+	for _, versions := range b.objects {
+		for i := range versions {
+			if versions[i].FileID == srcVer.FileID {
+				cp := versions[i]
+				src = &cp
+				break
+			}
+		}
+		if src != nil {
+			break
+		}
+	}
+	if src == nil {
+		return ObjectItem{}, fmt.Errorf("source fileID %q not found", srcVer.FileID)
+	}
+	now := time.Now().UnixMilli()
+	newObj := FakeObject{
+		Name:            destKey,
+		FileID:          fmt.Sprintf("fid-%s-%d", destKey, len(b.objects[destKey])+1),
+		ContentType:     src.ContentType,
+		UploadTimestamp: now,
+		Action:          "upload",
+		Data:            append([]byte(nil), src.Data...),
+	}
+	b.objects[destKey] = append(b.objects[destKey], newObj)
+	return ObjectItem{
+		Name:            newObj.Name,
+		FileID:          newObj.FileID,
+		ContentType:     newObj.ContentType,
+		Size:            int64(len(newObj.Data)),
+		UploadTimestamp: newObj.UploadTimestamp,
+		IsFolder:        false,
+	}, nil
 }
 
 func (b *FakeBucket) DeleteObject(ctx context.Context, key, fileID string) error {

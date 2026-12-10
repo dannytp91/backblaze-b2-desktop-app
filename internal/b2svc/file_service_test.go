@@ -1,7 +1,11 @@
 package b2svc
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"b2desktop/internal/b2client"
@@ -108,5 +112,173 @@ func TestFileService_DeleteObjectVersionTargeted(t *testing.T) {
 	// Deleting unknown fileID propagates error.
 	if err := svc.DeleteObject("docs", "report.pdf", "nonexistent"); err == nil {
 		t.Fatal("expected error deleting nonexistent fileID")
+	}
+}
+
+func TestFileService_VersionsRestoreAndDownload(t *testing.T) {
+	repo := newMemAccountRepo()
+	credStore := creds.NewMemoryStore()
+	factory := b2client.NewFakeFactory()
+
+	fc := b2client.NewFakeClient()
+	bkt := fc.AddBucket("docs", "allPrivate")
+	bkt.PutObject(b2client.FakeObject{Name: "notes.txt", FileID: "v1", ContentType: "text/plain", Data: []byte("version one")})
+	bkt.PutObject(b2client.FakeObject{Name: "notes.txt", FileID: "v2", ContentType: "text/plain", Data: []byte("version two")})
+	bkt.PutObject(b2client.FakeObject{Name: "notes.txt", FileID: "v3-hide", Action: "hide"})
+	factory.Register("key-1234", "sec", fc)
+
+	auth := NewAuthService(repo, credStore, factory)
+	if _, err := auth.AddAccount(AddAccountRequest{Label: "Std", KeyID: "key-1234", AppKey: "sec"}); err != nil {
+		t.Fatalf("AddAccount: %v", err)
+	}
+	svc := NewFileService(auth)
+
+	versions, err := svc.ListVersions("docs", "notes.txt")
+	if err != nil {
+		t.Fatalf("ListVersions: %v", err)
+	}
+	if len(versions) != 3 {
+		t.Fatalf("expected 3 versions, got %d", len(versions))
+	}
+	if versions[0].FileID != "v3-hide" || versions[0].Action != "hide" || !versions[0].IsLatest {
+		t.Fatalf("unexpected newest version: %+v", versions[0])
+	}
+	if versions[2].FileID != "v1" || versions[2].IsLatest {
+		t.Fatalf("unexpected oldest version: %+v", versions[2])
+	}
+
+	// Download historical version v1 to disk.
+	dest := filepath.Join(t.TempDir(), "notes-v1.txt")
+	if err := svc.DownloadVersion("docs", "v1", dest); err != nil {
+		t.Fatalf("DownloadVersion: %v", err)
+	}
+	got, err := os.ReadFile(dest)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if string(got) != "version one" {
+		t.Fatalf("downloaded %q, want %q", string(got), "version one")
+	}
+
+	// Restore v1 as the new latest version.
+	restored, err := svc.RestoreVersion("docs", "notes.txt", "v1")
+	if err != nil {
+		t.Fatalf("RestoreVersion: %v", err)
+	}
+	if restored.Name != "notes.txt" || restored.Size != int64(len("version one")) {
+		t.Fatalf("unexpected restored item: %+v", restored)
+	}
+	after, err := svc.ListVersions("docs", "notes.txt")
+	if err != nil {
+		t.Fatalf("ListVersions after restore: %v", err)
+	}
+	if len(after) != 4 || after[0].FileID != restored.FileID || after[0].Action != "upload" {
+		t.Fatalf("expected 4 versions with restored latest, got %+v", after)
+	}
+}
+
+func TestFileService_RenameObject(t *testing.T) {
+	repo := newMemAccountRepo()
+	credStore := creds.NewMemoryStore()
+	factory := b2client.NewFakeFactory()
+
+	fc := b2client.NewFakeClient()
+	bkt := fc.AddBucket("docs", "allPrivate")
+	bkt.PutObject(b2client.FakeObject{Name: "draft.txt", FileID: "v1", ContentType: "text/plain", Data: []byte("hello")})
+	bkt.PutObject(b2client.FakeObject{Name: "existing.txt", FileID: "e1", ContentType: "text/plain", Data: []byte("keep")})
+	factory.Register("key-1234", "sec", fc)
+
+	auth := NewAuthService(repo, credStore, factory)
+	if _, err := auth.AddAccount(AddAccountRequest{Label: "Std", KeyID: "key-1234", AppKey: "sec"}); err != nil {
+		t.Fatalf("AddAccount: %v", err)
+	}
+	svc := NewFileService(auth)
+
+	// Reject same name, invalid slashes, and overwriting existing active object.
+	if _, err := svc.RenameObject("docs", "draft.txt", "v1", "draft.txt", false); err == nil {
+		t.Fatal("expected error renaming to same key")
+	}
+	if _, err := svc.RenameObject("docs", "draft.txt", "v1", "/bad.txt", false); err == nil {
+		t.Fatal("expected error for leading slash")
+	}
+	if _, err := svc.RenameObject("docs", "draft.txt", "v1", "folder/", false); err == nil {
+		t.Fatal("expected error for trailing slash")
+	}
+	if _, err := svc.RenameObject("docs", "draft.txt", "v1", "existing.txt", false); err == nil {
+		t.Fatal("expected error overwriting existing destination")
+	}
+
+	// Valid rename copies to new key and removes original version.
+	renamed, err := svc.RenameObject("docs", "draft.txt", "v1", "archive/final.txt", false)
+	if err != nil {
+		t.Fatalf("RenameObject: %v", err)
+	}
+	if renamed.Name != "archive/final.txt" || renamed.Size != 5 {
+		t.Fatalf("unexpected renamed item: %+v", renamed)
+	}
+
+	oldVersions, err := svc.ListVersions("docs", "draft.txt")
+	if err != nil {
+		t.Fatalf("ListVersions old: %v", err)
+	}
+	if len(oldVersions) != 0 {
+		t.Fatalf("expected original version deleted, got %+v", oldVersions)
+	}
+
+	newVersions, err := svc.ListVersions("docs", "archive/final.txt")
+	if err != nil {
+		t.Fatalf("ListVersions new: %v", err)
+	}
+	if len(newVersions) != 1 || newVersions[0].FileID != renamed.FileID {
+		t.Fatalf("expected renamed version at destination, got %+v", newVersions)
+	}
+
+	// Rename with deleteOldVersions=true removes older versions of the original key too.
+	bkt.PutObject(b2client.FakeObject{Name: "multi.txt", FileID: "m1", ContentType: "text/plain", Data: []byte("old")})
+	bkt.PutObject(b2client.FakeObject{Name: "multi.txt", FileID: "m2", ContentType: "text/plain", Data: []byte("new")})
+	if _, err := svc.RenameObject("docs", "multi.txt", "m2", "multi-moved.txt", true); err != nil {
+		t.Fatalf("RenameObject(deleteOldVersions=true): %v", err)
+	}
+	rem, err := svc.ListVersions("docs", "multi.txt")
+	if err != nil {
+		t.Fatalf("ListVersions multi.txt: %v", err)
+	}
+	if len(rem) != 0 {
+		t.Fatalf("expected all old versions deleted, got %+v", rem)
+	}
+}
+
+type flakyDeleteBucket struct {
+	b2client.Bucket
+	errs     []error
+	attempts int
+}
+
+func (f *flakyDeleteBucket) DeleteObject(_ context.Context, _, _ string) error {
+	idx := f.attempts
+	f.attempts++
+	if idx < len(f.errs) {
+		return f.errs[idx]
+	}
+	return nil
+}
+
+func TestDeleteWithRetry(t *testing.T) {
+	// Recovers after two transient errors on the third attempt.
+	flaky := &flakyDeleteBucket{errs: []error{errors.New("timeout"), errors.New("503")}}
+	if err := deleteWithRetry(context.Background(), flaky, "a.txt", "v1"); err != nil {
+		t.Fatalf("expected retry recovery, got %v", err)
+	}
+	if flaky.attempts != 3 {
+		t.Fatalf("attempts=%d, want 3", flaky.attempts)
+	}
+
+	// Bails immediately on permission denied without retrying.
+	denied := &flakyDeleteBucket{errs: []error{b2client.ErrPermissionDenied}}
+	if err := deleteWithRetry(context.Background(), denied, "a.txt", "v1"); !errors.Is(err, b2client.ErrPermissionDenied) {
+		t.Fatalf("expected ErrPermissionDenied, got %v", err)
+	}
+	if denied.attempts != 1 {
+		t.Fatalf("permission denied attempts=%d, want 1", denied.attempts)
 	}
 }
