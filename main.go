@@ -81,6 +81,7 @@ func main() {
 	dbService := b2svc.NewDbService(store, "")
 	authService := b2svc.NewAuthService(store.Accounts(), creds.NewKeyringStore(), b2client.NewBlazerFactory())
 	bucketService := b2svc.NewBucketService(authService)
+	keyService := b2svc.NewKeyService(authService)
 	fileService := b2svc.NewFileService(authService)
 	searchService := b2svc.NewSearchService(store.Search(), authService, tagging.NewRuleTagger(), func(dto b2svc.DeepIndexStatusDTO) {
 		if app != nil {
@@ -129,6 +130,7 @@ func main() {
 			application.NewService(dbService),
 			application.NewService(authService),
 			application.NewService(bucketService),
+			application.NewService(keyService),
 			application.NewService(fileService),
 			application.NewService(transferService),
 			application.NewService(searchService),

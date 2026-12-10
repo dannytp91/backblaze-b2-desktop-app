@@ -7,6 +7,7 @@ import * as DbService from "./dbservice.js";
 import * as DiagnosticsService from "./diagnosticsservice.js";
 import * as EditService from "./editservice.js";
 import * as FileService from "./fileservice.js";
+import * as KeyService from "./keyservice.js";
 import * as SearchService from "./searchservice.js";
 import * as TransferService from "./transferservice.js";
 export {
@@ -16,6 +17,7 @@ export {
     DiagnosticsService,
     EditService,
     FileService,
+    KeyService,
     SearchService,
     TransferService
 };
@@ -32,6 +34,7 @@ export type {
     EditSessionDTO,
     FileIndexer,
     IndexedFileDTO,
+    KeyListResult,
     SDKCapabilityDTO,
     TagCountDTO,
     TransferDTO

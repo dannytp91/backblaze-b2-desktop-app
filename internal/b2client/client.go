@@ -24,6 +24,51 @@ type BucketInfo struct {
 	Type string `json:"type"`
 }
 
+// LifecycleRule configures automatic hiding, deletion, or unfinished large-file cancellation.
+type LifecycleRule struct {
+	Prefix                      string `json:"prefix"`
+	DaysNewUntilHidden          int    `json:"daysNewUntilHidden"`
+	DaysHiddenUntilDeleted      int    `json:"daysHiddenUntilDeleted"`
+	DaysUnfinishedUntilCanceled int    `json:"daysUnfinishedUntilCanceled"`
+}
+
+// CORSRule configures cross-origin access for a B2 bucket.
+type CORSRule struct {
+	Name              string   `json:"name"`
+	AllowedOrigins    []string `json:"allowedOrigins"`
+	AllowedHeaders    []string `json:"allowedHeaders"`
+	AllowedOperations []string `json:"allowedOperations"`
+	ExposeHeaders     []string `json:"exposeHeaders"`
+	MaxAgeSeconds     int      `json:"maxAgeSeconds"`
+}
+
+// BucketRules bundles a bucket's lifecycle and CORS rules.
+type BucketRules struct {
+	LifecycleRules []LifecycleRule `json:"lifecycleRules"`
+	CORSRules      []CORSRule      `json:"corsRules"`
+}
+
+// AppKeyInfo is a JSON-friendly representation of a Backblaze B2 application key.
+// Secret is only populated immediately upon CreateKey.
+type AppKeyInfo struct {
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	Capabilities []string `json:"capabilities"`
+	BucketIDs    []string `json:"bucketIds"`
+	Prefix       string   `json:"prefix"`
+	Expires      int64    `json:"expires"`
+	Secret       string   `json:"secret,omitempty"`
+}
+
+// CreateKeyOptions configures a new B2 application key.
+type CreateKeyOptions struct {
+	Name         string   `json:"name"`
+	Capabilities []string `json:"capabilities"`
+	BucketIDs    []string `json:"bucketIds"`
+	Prefix       string   `json:"prefix"`
+	ValidSeconds int64    `json:"validSeconds"`
+}
+
 // ObjectItem represents either a synthetic folder prefix or a file object in a bucket listing.
 type ObjectItem struct {
 	Name            string `json:"name"`
@@ -68,11 +113,14 @@ type Factory interface {
 	NewClient(ctx context.Context, keyID, appKey string) (Client, error)
 }
 
-// Client is the narrow Stage 1 B2 client interface.
+// Client is the narrow B2 client interface.
 type Client interface {
 	ListBuckets(ctx context.Context) ([]BucketInfo, error)
 	Bucket(ctx context.Context, name string) (Bucket, error)
 	CreateBucket(ctx context.Context, name, bucketType string) (BucketInfo, error)
+	ListKeys(ctx context.Context, limit int, cursor string) ([]AppKeyInfo, string, error)
+	CreateKey(ctx context.Context, opts CreateKeyOptions) (AppKeyInfo, error)
+	DeleteKey(ctx context.Context, keyID string) error
 }
 
 // Bucket is the narrow B2 bucket interface.
@@ -81,6 +129,9 @@ type Bucket interface {
 	Info(ctx context.Context) (BucketInfo, error)
 	Delete(ctx context.Context) error
 	UpdateType(ctx context.Context, bucketType string) error
+	GetRules(ctx context.Context) (BucketRules, error)
+	UpdateLifecycleRules(ctx context.Context, rules []LifecycleRule) error
+	UpdateCORSRules(ctx context.Context, rules []CORSRule) error
 	ListObjects(ctx context.Context, prefix, cursor string, limit int) (ListResult, error)
 	ListVersions(ctx context.Context, key string) ([]ObjectVersion, error)
 	CopyObject(ctx context.Context, src ObjectVersion, destKey string) (ObjectItem, error)
@@ -210,6 +261,94 @@ func (c *blazerClient) CreateBucket(ctx context.Context, name, bucketType string
 	}, nil
 }
 
+func (c *blazerClient) ListKeys(ctx context.Context, limit int, cursor string) ([]AppKeyInfo, string, error) {
+	start := time.Now()
+	if limit <= 0 {
+		limit = 100
+	}
+	keys, next, err := c.c.ListKeys(ctx, limit, cursor)
+	if errors.Is(err, io.EOF) {
+		err = nil
+		next = ""
+	}
+	slog.Info("b2.ListKeys", "count", len(keys), "has_more", next != "", "duration_ms", time.Since(start).Milliseconds(), "err", err)
+	if err != nil {
+		return nil, "", err
+	}
+	out := make([]AppKeyInfo, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, mapBlazerKey(k, false))
+	}
+	return out, next, nil
+}
+
+func (c *blazerClient) CreateKey(ctx context.Context, opts CreateKeyOptions) (AppKeyInfo, error) {
+	start := time.Now()
+	var b2Opts []b2.KeyOption
+	if len(opts.Capabilities) > 0 {
+		b2Opts = append(b2Opts, b2.Capabilities(opts.Capabilities...))
+	}
+	if len(opts.BucketIDs) > 0 {
+		b2Opts = append(b2Opts, b2.BucketIDs(opts.BucketIDs...))
+	}
+	if opts.Prefix != "" {
+		b2Opts = append(b2Opts, b2.Prefix(opts.Prefix))
+	}
+	if opts.ValidSeconds > 0 {
+		b2Opts = append(b2Opts, b2.Lifetime(time.Duration(opts.ValidSeconds)*time.Second))
+	}
+	k, err := c.c.CreateKey(ctx, opts.Name, b2Opts...)
+	slog.Info("b2.CreateKey", "name", opts.Name, "duration_ms", time.Since(start).Milliseconds(), "err", err)
+	if err != nil {
+		return AppKeyInfo{}, err
+	}
+	return mapBlazerKey(k, true), nil
+}
+
+func (c *blazerClient) DeleteKey(ctx context.Context, keyID string) error {
+	start := time.Now()
+	cursor := ""
+	for {
+		keys, next, err := c.c.ListKeys(ctx, 100, cursor)
+		eof := errors.Is(err, io.EOF)
+		if err != nil && !eof {
+			slog.Info("b2.DeleteKey", "key_id", keyID, "duration_ms", time.Since(start).Milliseconds(), "err", err)
+			return err
+		}
+		for _, k := range keys {
+			if k.ID() == keyID {
+				delErr := k.Delete(ctx)
+				slog.Info("b2.DeleteKey", "key_id", keyID, "duration_ms", time.Since(start).Milliseconds(), "err", delErr)
+				return delErr
+			}
+		}
+		if eof || next == "" {
+			break
+		}
+		cursor = next
+	}
+	return fmt.Errorf("application key %q not found", keyID)
+}
+
+func mapBlazerKey(k *b2.Key, includeSecret bool) AppKeyInfo {
+	var expires int64
+	if t := k.Expires(); !t.IsZero() {
+		expires = t.UnixMilli()
+	}
+	info := AppKeyInfo{
+		ID:           k.ID(),
+		Name:         k.Name(),
+		Capabilities: k.Capabilities(),
+		BucketIDs:    k.BucketIDs(),
+		Prefix:       k.Prefix(),
+		Expires:      expires,
+	}
+	if includeSecret {
+		info.Secret = k.Secret()
+	}
+	return info
+}
+
 const iterTTL = 5 * time.Minute
 
 type cachedIterator struct {
@@ -251,6 +390,75 @@ func (b *blazerBucket) UpdateType(ctx context.Context, bucketType string) error 
 	start := time.Now()
 	err := b.b.Update(ctx, &b2.BucketAttrs{Type: b2.BucketType(bucketType)})
 	slog.Info("b2.Bucket.Update", "bucket", b.b.Name(), "type", bucketType, "duration_ms", time.Since(start).Milliseconds(), "err", err)
+	return err
+}
+
+func (b *blazerBucket) GetRules(ctx context.Context) (BucketRules, error) {
+	start := time.Now()
+	attrs, err := b.b.Attrs(ctx)
+	slog.Info("b2.Bucket.Attrs", "bucket", b.b.Name(), "duration_ms", time.Since(start).Milliseconds(), "err", err)
+	if err != nil {
+		return BucketRules{}, err
+	}
+	out := BucketRules{
+		LifecycleRules: make([]LifecycleRule, 0),
+		CORSRules:      make([]CORSRule, 0),
+	}
+	if attrs == nil {
+		return out, nil
+	}
+	for _, r := range attrs.LifecycleRules {
+		out.LifecycleRules = append(out.LifecycleRules, LifecycleRule{
+			Prefix:                      r.Prefix,
+			DaysNewUntilHidden:          r.DaysNewUntilHidden,
+			DaysHiddenUntilDeleted:      r.DaysHiddenUntilDeleted,
+			DaysUnfinishedUntilCanceled: r.DaysUnfinishedUntilCanceled,
+		})
+	}
+	for _, r := range attrs.CORSRules {
+		out.CORSRules = append(out.CORSRules, CORSRule{
+			Name:              r.Name,
+			AllowedOrigins:    r.AllowedOrigins,
+			AllowedHeaders:    r.AllowedHeaders,
+			AllowedOperations: r.AllowedOperations,
+			ExposeHeaders:     r.ExposeHeaders,
+			MaxAgeSeconds:     r.MaxAgeSeconds,
+		})
+	}
+	return out, nil
+}
+
+func (b *blazerBucket) UpdateLifecycleRules(ctx context.Context, rules []LifecycleRule) error {
+	start := time.Now()
+	b2Rules := make([]b2.LifecycleRule, 0, len(rules))
+	for _, r := range rules {
+		b2Rules = append(b2Rules, b2.LifecycleRule{
+			Prefix:                      r.Prefix,
+			DaysNewUntilHidden:          r.DaysNewUntilHidden,
+			DaysHiddenUntilDeleted:      r.DaysHiddenUntilDeleted,
+			DaysUnfinishedUntilCanceled: r.DaysUnfinishedUntilCanceled,
+		})
+	}
+	err := b.b.Update(ctx, &b2.BucketAttrs{LifecycleRules: b2Rules})
+	slog.Info("b2.Bucket.Update(lifecycle)", "bucket", b.b.Name(), "count", len(b2Rules), "duration_ms", time.Since(start).Milliseconds(), "err", err)
+	return err
+}
+
+func (b *blazerBucket) UpdateCORSRules(ctx context.Context, rules []CORSRule) error {
+	start := time.Now()
+	b2Rules := make([]b2.CORSRule, 0, len(rules))
+	for _, r := range rules {
+		b2Rules = append(b2Rules, b2.CORSRule{
+			Name:              r.Name,
+			AllowedOrigins:    r.AllowedOrigins,
+			AllowedHeaders:    r.AllowedHeaders,
+			AllowedOperations: r.AllowedOperations,
+			ExposeHeaders:     r.ExposeHeaders,
+			MaxAgeSeconds:     r.MaxAgeSeconds,
+		})
+	}
+	err := b.b.Update(ctx, &b2.BucketAttrs{CORSRules: b2Rules})
+	slog.Info("b2.Bucket.Update(cors)", "bucket", b.b.Name(), "count", len(b2Rules), "duration_ms", time.Since(start).Milliseconds(), "err", err)
 	return err
 }
 
